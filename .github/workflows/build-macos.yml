@@ -36,7 +36,7 @@ jobs:
       matrix:
         include:
           - label: AppleSilicon
-            os: macos-14
+            os: macos-15
             platform_key: macos_arm64
           - label: Intel
             os: macos-15-intel
