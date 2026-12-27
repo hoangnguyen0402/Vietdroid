@@ -38,7 +38,7 @@ else:
 
 
 APP_DIR = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
-APP_VERSION = '1.23.12.12.16.16'
+APP_VERSION = '1.23.12.12.16.17'
 APP_COPYRIGHT = '© 2026 Vietdroid.com'
 CPU_ARCH = 'arm64' if ANDROID_ABI == 'arm64-v8a' else 'x86_64'
 if IS_WINDOWS:
@@ -1009,7 +1009,19 @@ class Android:
                 raise RuntimeError('Máy Mac chưa hỗ trợ Hypervisor.framework hoặc bản macOS quá cũ cho Android Emulator.')
             if IS_LINUX:
                 raise RuntimeError('Máy Linux cần bật KVM (/dev/kvm). Chạy: sudo usermod -aG kvm $USER rồi đăng nhập lại.')
-            raise RuntimeError('Máy cần hỗ trợ tăng tốc ảo hóa. Xem Hướng dẫn để bật Windows Hypervisor Platform.')
+            detail = ' '.join(
+                ln.strip() for ln in output.splitlines()
+                if ln.strip() and ln.strip().lower() != 'accel' and ln.strip().lower() != 'accel:'
+            )[:140]
+            if detail:
+                raise RuntimeError(
+                    f'Máy chưa bật xong ảo hóa phần cứng ({detail}). '
+                    'Kiểm tra VT-x/SVM trong BIOS, bật Windows Hypervisor Platform rồi Restart (xem vietdroid.com/va-loi/windows/loi-ao-hoa-whpx/).'
+                )
+            raise RuntimeError(
+                'Máy cần hỗ trợ tăng tốc ảo hóa (BIOS VT-x/SVM + Windows Hypervisor Platform). '
+                'Xem hướng dẫn xử lý tại vietdroid.com/va-loi/windows/loi-ao-hoa-whpx/.'
+            )
 
         proxy_url = None
         bridge = None
@@ -1789,7 +1801,10 @@ def release_port(port):
 
 
 def available_port(preferred=None):
-    ports = (preferred,) if preferred is not None else range(5560, 5585, 2)
+    # Try preferred console port first, then automatically fall back to any free even port pair
+    # so VietDroid can run side-by-side with MuMu, LDPlayer, Nox, or BlueStacks without port conflicts.
+    fallback_ports = (*range(5554, 5585, 2), *range(20000, 20200, 2))
+    ports = ([preferred] if preferred is not None else []) + [p for p in fallback_ports if p != preferred]
     for port in ports:
         if port in RESERVED_PORTS:
             continue
@@ -1803,9 +1818,7 @@ def available_port(preferred=None):
                 return port
             except OSError:
                 continue
-    if preferred is not None:
-        raise RuntimeError('Cổng mạng riêng của máy Android đang bận. Hãy đóng trình giả lập đang dùng cổng đó.')
-    raise RuntimeError('Đã hết cổng cho Android. Hãy đóng bớt trình giả lập rồi thử lại.')
+    raise RuntimeError('Đã hết cổng trống cho máy ảo Android. Hãy đóng bớt giả lập khác rồi thử lại.')
 
 
 def write_config(path, entries):
@@ -2549,8 +2562,13 @@ class Window:
         area = monitor_work_area(root, self.monitor)
         scale = self.dpi / 96
         if IS_WINDOWS:
-            border = USER32.GetSystemMetricsForDpi(32, self.dpi) + USER32.GetSystemMetricsForDpi(92, self.dpi)
-            title_height = USER32.GetSystemMetricsForDpi(4, self.dpi)
+            get_sm_dpi = getattr(USER32, 'GetSystemMetricsForDpi', None)
+            if get_sm_dpi is not None:
+                border = get_sm_dpi(32, self.dpi) + get_sm_dpi(92, self.dpi)
+                title_height = get_sm_dpi(4, self.dpi)
+            else:
+                border = USER32.GetSystemMetrics(32) + USER32.GetSystemMetrics(92)
+                title_height = USER32.GetSystemMetrics(4)
             extra_width, extra_height = 2 * border, 2 * border + title_height
         else:
             extra_width, extra_height = 16, 48

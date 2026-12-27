@@ -77,8 +77,8 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
-  { Ensure any running or hung VietDroid.exe and its WebView2 child processes exit before overwriting files }
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM VietDroid.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  { Close running VietDroid.exe ONLY (never use /T, which would kill this installer when launched by VietDroid auto-update!) }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM VietDroid.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(450);
   Result := '';
 end;

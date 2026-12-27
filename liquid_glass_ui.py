@@ -2655,6 +2655,11 @@ class LiquidGlassBridge:
         return {'ok': True}
 
     def open_guide(self):
+        try:
+            if webbrowser.open('https://vietdroid.com/va-loi/'):
+                return {'ok': True}
+        except Exception:
+            pass
         readme = self.core.APP_DIR / 'README.md'
         if readme.is_file():
             self._open_file(readme)
@@ -2787,8 +2792,6 @@ class LiquidGlassBridge:
                 )
                 self._set_notice('Đang cài đặt bản cập nhật…', 'VietDroid sẽ tự đóng và mở lại sau vài giây.')
                 time.sleep(0.35)
-                self.closing = True
-                self.stop_poll.set()
                 with contextlib.suppress(Exception):
                     self.keymapper.stop_all()
                 for m in list(self.machines):
@@ -2796,7 +2799,13 @@ class LiquidGlassBridge:
                         with contextlib.suppress(Exception):
                             m.stop()
                             m.reap()
-                self._launch_update_installer(installer)
+                if not self._launch_update_installer(installer):
+                    raise RuntimeError(
+                        'Không mở được trình cài đặt bản mới (có thể bị hủy UAC hoặc Windows Defender chặn). '
+                        'Hãy mở vietdroid.com/download/ để tải bản mới trực tiếp.'
+                    )
+                self.closing = True
+                self.stop_poll.set()
                 if self.core.IS_WINDOWS:
                     hwnd = self._host_hwnd()
                     if hwnd:
@@ -2933,24 +2942,46 @@ class LiquidGlassBridge:
 
     def _launch_update_installer(self, installer):
         if installer is None or not Path(installer).is_file():
-            return
+            return False
         installer = Path(installer)
         if self.core.IS_WINDOWS:
-            with contextlib.suppress(OSError):
-                ctypes.windll.shell32.ShellExecuteW(
+            params = '/SP- /SILENT /CLOSEAPPLICATIONS /LAUNCHAFTERUPDATE'
+            verb = 'open'
+            if getattr(sys, 'frozen', False):
+                install_dir = Path(sys.executable).resolve().parent
+                params += f' /DIR="{install_dir}"'
+                # Elevate cleanly via UAC if installed in a protected folder like C:\Program Files\VietDroid
+                probe = install_dir / '.vietdroid_update_probe'
+                try:
+                    probe.write_bytes(b'ok')
+                    probe.unlink(missing_ok=True)
+                except OSError:
+                    verb = 'runas'
+            try:
+                rc = ctypes.windll.shell32.ShellExecuteW(
                     None,
-                    'open',
+                    verb,
                     str(installer),
-                    '/SILENT /CLOSEAPPLICATIONS /LAUNCHAFTERUPDATE',
+                    params,
                     str(installer.parent),
                     1,
                 )
-        elif self.core.IS_MACOS:
-            with contextlib.suppress(OSError):
+                return int(rc) > 32
+            except OSError:
+                return False
+        if self.core.IS_MACOS:
+            try:
                 subprocess.Popen(['open', str(installer)])
-        elif self.core.IS_LINUX:
-            with contextlib.suppress(OSError):
+                return True
+            except OSError:
+                return False
+        if self.core.IS_LINUX:
+            try:
                 subprocess.Popen(['xdg-open', str(installer.parent)])
+                return True
+            except OSError:
+                return False
+        return False
 
     def shutdown(self):
         self.closing = True
