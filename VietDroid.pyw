@@ -1468,6 +1468,8 @@ class Android:
             return 'Máy Windows đang thiếu thư viện Microsoft Visual C++ Redistributable (x64). Hãy cài bản VC++ mới nhất từ Microsoft rồi mở lại.'
         if re.search(r'(?i)(Cannot allocate memory|Failed to allocate|not enough memory|insufficient memory)', text):
             return 'Máy tính không đủ RAM trống cho cấu hình hiện tại. Hãy đổi Chế độ hiệu năng sang Siêu nhẹ (2 GB RAM) rồi chạy lại.'
+        if re.search(r'(?i)(ANDROID_AVD_HOME is defined but there is no file|Unknown AVD name|unknown virtual device name)', text):
+            return 'Emulator không đọc được cấu hình tại thư mục lưu (tránh lưu thẳng ở gốc ổ đĩa như D:\\ hoặc E:\\ — hãy tạo máy vào thư mục con như E:\\VietDroid-AVD).'
         if re.search(r'(?i)(hasSufficientHwGpu.{0,80}fail|libgfxstream|Could not create OpenGL|Failed to initialize opengles|Vulkan.{0,40}fail)', text):
             return 'Driver card đồ họa máy tính không tương thích. Hãy đổi mục Đồ họa sang DirectX (ANGLE) hoặc Kết xuất bằng CPU.'
         # Extract last actionable ERROR / FATAL / PANIC line from log so users and support immediately see the real cause.

@@ -2263,9 +2263,14 @@ class LiquidGlassBridge:
             index = self.next_index
             name = self.core.machine_name(payload.get('name')) or f'Máy {index}'
             avd_home = self.core.storage_home(payload.get('avd_home'))
+            if self.core.IS_WINDOWS and avd_home.parent == avd_home:
+                avd_home = avd_home / 'VietDroid-AVD'
             path_issue = _unsafe_emu_path_reason(avd_home)
             if path_issue:
                 return {'ok': False, 'error': path_issue}
+            if avd_home != self.core.AVDS:
+                with contextlib.suppress(OSError):
+                    avd_home.mkdir(parents=True, exist_ok=True)
             profile = payload.get('profile') if payload.get('profile') in self.core.PROFILES else self.core.recommended_profile()
             default_gfx = 'Tự động' if self.core.IS_MACOS else 'GPU của máy'
             graphics = payload.get('graphics') if payload.get('graphics') in self.core.GRAPHICS else default_gfx
@@ -2640,7 +2645,10 @@ class LiquidGlassBridge:
         )
         if not folders:
             return ''
-        chosen = str(folders[0])
+        chosen_path = Path(str(folders[0]))
+        if self.core.IS_WINDOWS and chosen_path.parent == chosen_path:
+            chosen_path = chosen_path / 'VietDroid-AVD'
+        chosen = str(chosen_path)
         drv_lbl, free_gb = _drive_free_info(chosen)
         return {'path': chosen, 'drive_label': drv_lbl, 'drive_free_gb': round(free_gb, 1)}
 
@@ -3089,10 +3097,15 @@ def _drive_free_info(path):
 
 
 def _unsafe_emu_path_reason(path):
-    """Detect Windows path characters (commas or non-ASCII Vietnamese) that break QEMU/Emulator."""
+    """Detect Windows path characters (bare drive root, commas, or non-ASCII Vietnamese) that break QEMU/Emulator."""
     text = str(path or '')
     if not text:
         return ''
+    if os.name == 'nt':
+        with contextlib.suppress(Exception):
+            p = Path(text)
+            if p.drive and p.parent == p:
+                return f'Không thể lưu máy ảo trực tiếp ở thư mục gốc ổ đĩa ({p}). Hãy chọn thư mục con (vd: {p}VietDroid-AVD).'
     if ',' in text:
         return 'Đường dẫn chứa dấu phẩy (,) làm Android Emulator/QEMU lỗi. Hãy chọn thư mục không dấu phẩy (vd: E:\\VietDroid-AVD).'
     if any(ord(ch) > 127 for ch in text):
