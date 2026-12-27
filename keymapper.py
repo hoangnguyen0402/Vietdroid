@@ -1,8 +1,10 @@
 import contextlib
 import ctypes
+import gc
 import json
 import math
 import os
+import queue
 import re
 import socket
 import sys
@@ -67,9 +69,58 @@ IGNORED_SYSTEM_PACKAGES = {
     'com.android.documentsui',
 }
 
+KEY_LABELS = {
+    'UP': '↑',
+    'DOWN': '↓',
+    'LEFT': '←',
+    'RIGHT': '→',
+    'SPACE': 'SPC',
+    'ENTER': 'ENT',
+    'SHIFT': 'SHF',
+    'CTRL': 'CTL',
+}
+
+
+def _display_key(name):
+    k = str(name or '?').upper()
+    return KEY_LABELS.get(k, k)
+
+
+def _keysym_to_vk_name(keysym):
+    sym = str(keysym or '').upper()
+    mapping = {
+        'SPACE': 'SPACE',
+        'TAB': 'TAB',
+        'SHIFT_L': 'SHIFT',
+        'SHIFT_R': 'SHIFT',
+        'CONTROL_L': 'CTRL',
+        'CONTROL_R': 'CTRL',
+        'ALT_L': 'ALT',
+        'ALT_R': 'ALT',
+        'RETURN': 'ENTER',
+        'UP': 'UP',
+        'DOWN': 'DOWN',
+        'LEFT': 'LEFT',
+        'RIGHT': 'RIGHT',
+    }
+    if sym in mapping:
+        return mapping[sym]
+    if len(sym) == 1 and sym in VK_MAP:
+        return sym
+    return ''
+
+
+def _swipe_target(item):
+    tx = item.get('tx')
+    ty = item.get('ty')
+    if isinstance(tx, (int, float)) and isinstance(ty, (int, float)):
+        return max(0.03, min(0.97, float(tx))), max(0.04, min(0.96, float(ty)))
+    return min(0.96, float(item.get('x', 0.5)) + 0.08), max(0.04, float(item.get('y', 0.5)) - 0.08)
+
+
 PRESETS = {
     'moba': {
-        'wasd': {'x': 0.16, 'y': 0.75, 'radius': 0.10},
+        'wasd': {'x': 0.16, 'y': 0.75, 'radius': 0.10, 'up': 'W', 'down': 'S', 'left': 'A', 'right': 'D'},
         'keys': [
             {'id': 1, 'key': 'SPACE', 'label': 'Đánh', 'type': 'tap', 'x': 0.88, 'y': 0.80},
             {'id': 2, 'key': 'Q', 'label': 'Chiêu 1', 'type': 'tap', 'x': 0.76, 'y': 0.83},
@@ -80,7 +131,7 @@ PRESETS = {
         ],
     },
     'fps': {
-        'wasd': {'x': 0.16, 'y': 0.74, 'radius': 0.10},
+        'wasd': {'x': 0.16, 'y': 0.74, 'radius': 0.10, 'up': 'W', 'down': 'S', 'left': 'A', 'right': 'D'},
         'keys': [
             {'id': 1, 'key': 'SPACE', 'label': 'Nhảy', 'type': 'tap', 'x': 0.89, 'y': 0.78},
             {'id': 2, 'key': 'C', 'label': 'Ngồi', 'type': 'tap', 'x': 0.80, 'y': 0.84},
@@ -90,7 +141,7 @@ PRESETS = {
         ],
     },
     'rpg': {
-        'wasd': {'x': 0.16, 'y': 0.75, 'radius': 0.10},
+        'wasd': {'x': 0.16, 'y': 0.75, 'radius': 0.10, 'up': 'W', 'down': 'S', 'left': 'A', 'right': 'D'},
         'keys': [
             {'id': 1, 'key': 'SPACE', 'label': 'Đánh', 'type': 'tap', 'x': 0.88, 'y': 0.80},
             {'id': 2, 'key': '1', 'label': 'Skill 1', 'type': 'tap', 'x': 0.76, 'y': 0.82},
@@ -458,8 +509,7 @@ class MachineKeymapSession:
         if self._overlay_running:
             return
         self._overlay_running = True
-        self._overlay_thread = threading.Thread(target=self._run_overlay_tk, daemon=True)
-        self._overlay_thread.start()
+        _OVERLAY_HOST.attach(self)
 
     def _watcher_loop(self):
         while not self.stop_event.wait(1.4):
@@ -527,11 +577,15 @@ class MachineKeymapSession:
                 time.sleep(0.04)
                 continue
 
-            # Process WASD joystick (slot 0)
+            # Process 4-way movement joystick (slot 0, supports custom keys e.g. WASD or Arrows)
             wasd = prof.get('wasd')
             if wasd:
-                dx = (-1.0 if _key_down_win(VK_MAP['A']) else 0.0) + (1.0 if _key_down_win(VK_MAP['D']) else 0.0)
-                dy = (-1.0 if _key_down_win(VK_MAP['W']) else 0.0) + (1.0 if _key_down_win(VK_MAP['S']) else 0.0)
+                k_left = VK_MAP.get(str(wasd.get('left', 'A')).upper(), 0)
+                k_right = VK_MAP.get(str(wasd.get('right', 'D')).upper(), 0)
+                k_up = VK_MAP.get(str(wasd.get('up', 'W')).upper(), 0)
+                k_down = VK_MAP.get(str(wasd.get('down', 'S')).upper(), 0)
+                dx = (-1.0 if _key_down_win(k_left) else 0.0) + (1.0 if _key_down_win(k_right) else 0.0)
+                dy = (-1.0 if _key_down_win(k_up) else 0.0) + (1.0 if _key_down_win(k_down) else 0.0)
                 if dx != 0.0 or dy != 0.0:
                     length = math.hypot(dx, dy)
                     nx = wasd['x'] + (dx / length) * wasd.get('radius', 0.10)
@@ -550,7 +604,7 @@ class MachineKeymapSession:
                     self._wasd_active = False
                     self._wasd_vec = (0.0, 0.0)
 
-            # Process Tap & Swipe keys (slots 1..9)
+            # Process Tap & Directional Swipe keys (slots 1..9)
             for item in prof.get('keys', []):
                 kname = str(item.get('key', '')).upper()
                 vk = VK_MAP.get(kname, 0)
@@ -563,8 +617,7 @@ class MachineKeymapSession:
                     slot = self._alloc_slot()
                     self._key_slots[kid] = slot
                     if item.get('type') == 'swipe':
-                        tx = min(0.96, item['x'] + 0.08)
-                        ty = max(0.04, item['y'] - 0.08)
+                        tx, ty = _swipe_target(item)
                         self.touch.swipe(slot, item['x'], item['y'], tx, ty)
                     else:
                         self.touch.touch_down(slot, item['x'], item['y'])
@@ -595,288 +648,577 @@ class MachineKeymapSession:
                 style = (style | WS_EX_LAYERED | WS_EX_TOOLWINDOW) & ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
             USER32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
 
-    def _run_overlay_tk(self):
-        try:
-            root = tk.Tk()
-            root.overrideredirect(True)
-            root.attributes('-topmost', True)
-            root.configure(bg=self.CHROMA_KEY)
-            root.attributes('-transparentcolor', self.CHROMA_KEY)
+    def _build_overlay_window(self, master):
+        """Build a Toplevel overlay window inside the single shared Tk thread (prevents tcl86t.dll crashes)."""
+        win = tk.Toplevel(master)
+        win.overrideredirect(True)
+        win.attributes('-topmost', True)
+        win.configure(bg=self.CHROMA_KEY)
+        win.attributes('-transparentcolor', self.CHROMA_KEY)
 
-            canvas = tk.Canvas(root, bg=self.CHROMA_KEY, highlightthickness=0, bd=0)
-            canvas.pack(fill='both', expand=True)
+        canvas = tk.Canvas(win, bg=self.CHROMA_KEY, highlightthickness=0, bd=0)
+        canvas.pack(fill='both', expand=True)
 
-            # Top Liquid Glass Editor Toolbar (visible ONLY in Edit Mode)
-            toolbar = tk.Frame(root, bg='#0f1c33', highlightbackground='#38bdf8', highlightthickness=1)
-            pkg_var = tk.StringVar(value='Cài phím chơi game')
-            tk.Label(toolbar, textvariable=pkg_var, bg='#0f1c33', fg='#7dd3fc', font=('Segoe UI', 9, 'bold')).pack(side='left', padx=(8, 6))
+        # Top Liquid Glass Editor Toolbar (visible ONLY in Edit Mode)
+        toolbar = tk.Frame(win, bg='#0f1c33', highlightbackground='#38bdf8', highlightthickness=1)
+        pkg_lbl = tk.Label(toolbar, text='Cài phím chơi game', bg='#0f1c33', fg='#7dd3fc', font=('Segoe UI', 9, 'bold'))
+        pkg_lbl.pack(side='left', padx=(8, 6))
 
-            state = {'selected': None, 'drag': None, 'last_rect': None, 'last_edit': None, 'last_sig': None}
+        # Contextual Setup Bar (appears right below toolbar when a key or joystick is selected)
+        setup_bar = tk.Frame(win, bg='#0c182c', highlightbackground='#34d399', highlightthickness=1)
 
-            def add_tap():
-                with self.lock:
-                    if not self.profile:
-                        self.profile = _clone_preset('moba')
-                    keys = self.profile.setdefault('keys', [])
-                    nid = max((k['id'] for k in keys), default=0) + 1
-                    keys.append({'id': nid, 'key': 'G', 'label': 'Chạm', 'type': 'tap', 'x': 0.50, 'y': 0.50})
-                    state['selected'] = nid
-                redraw(force=True)
+        state = {
+            'selected': None,      # None | 'wasd' | key_id (int)
+            'bind_dir': None,      # None | 'up' | 'down' | 'left' | 'right'
+            'drag': None,          # None | ('wasd', None) | ('key', id) | ('swipe_end', id)
+            'last_rect': None,
+            'last_edit': None,
+            'last_sig': None,
+            'last_setup_sig': None,
+            'closed': False,
+        }
 
-            def add_swipe():
-                with self.lock:
-                    if not self.profile:
-                        self.profile = _clone_preset('moba')
-                    keys = self.profile.setdefault('keys', [])
-                    nid = max((k['id'] for k in keys), default=0) + 1
-                    keys.append({'id': nid, 'key': 'T', 'label': 'Vuốt', 'type': 'swipe', 'x': 0.54, 'y': 0.45})
-                    state['selected'] = nid
-                redraw(force=True)
+        btn_style = {
+            'bg': '#1b3152', 'fg': '#f1f5f9', 'activebackground': '#0284c7', 'activeforeground': '#ffffff',
+            'relief': 'flat', 'bd': 0, 'padx': 7, 'pady': 3, 'font': ('Segoe UI', 8, 'bold'), 'cursor': 'hand2',
+        }
+        sub_btn = {
+            'bg': '#172b47', 'fg': '#e2e8f0', 'activebackground': '#0284c7', 'activeforeground': '#ffffff',
+            'relief': 'flat', 'bd': 0, 'padx': 6, 'pady': 2, 'font': ('Segoe UI', 8, 'bold'), 'cursor': 'hand2',
+        }
 
-            def toggle_wasd():
-                with self.lock:
-                    if not self.profile:
-                        self.profile = _clone_preset('moba')
-                    if self.profile.get('wasd'):
-                        self.profile['wasd'] = None
-                    else:
-                        self.profile['wasd'] = {'x': 0.16, 'y': 0.75, 'radius': 0.10}
-                redraw(force=True)
+        def find_selected_key():
+            if not self.profile or not isinstance(state['selected'], int):
+                return None
+            for item in self.profile.get('keys', []):
+                if item['id'] == state['selected']:
+                    return item
+            return None
 
-            def apply_preset(name):
-                with self.lock:
-                    self.profile = _clone_preset(name)
-                    state['selected'] = None
-                redraw(force=True)
+        def add_tap():
+            with self.lock:
+                if not self.profile:
+                    self.profile = _clone_preset('moba')
+                keys = self.profile.setdefault('keys', [])
+                nid = max((k['id'] for k in keys), default=0) + 1
+                keys.append({'id': nid, 'key': 'G', 'label': 'Chạm', 'type': 'tap', 'x': 0.50, 'y': 0.50})
+                state['selected'] = nid
+                state['bind_dir'] = None
+            redraw(force=True)
 
-            def save_and_play():
-                with self.lock:
-                    pkg = self.active_package or '_default'
-                    if self.profile:
-                        self.store.save(pkg, self.profile)
-                    self.editing = False
-                    self.manual_enabled = True
-                    state['selected'] = None
-                redraw(force=True)
+        def add_swipe():
+            with self.lock:
+                if not self.profile:
+                    self.profile = _clone_preset('moba')
+                keys = self.profile.setdefault('keys', [])
+                nid = max((k['id'] for k in keys), default=0) + 1
+                keys.append({'id': nid, 'key': 'A', 'label': 'Vuốt ←', 'type': 'swipe', 'x': 0.54, 'y': 0.50, 'tx': 0.34, 'ty': 0.50})
+                state['selected'] = nid
+                state['bind_dir'] = None
+            redraw(force=True)
 
-            def close_editor():
-                with self.lock:
-                    self.editing = False
-                    state['selected'] = None
-                redraw(force=True)
+        def toggle_wasd():
+            with self.lock:
+                if not self.profile:
+                    self.profile = _clone_preset('moba')
+                if self.profile.get('wasd'):
+                    self.profile['wasd'] = None
+                    if state['selected'] == 'wasd':
+                        state['selected'] = None
+                        state['bind_dir'] = None
+                else:
+                    self.profile['wasd'] = {'x': 0.16, 'y': 0.75, 'radius': 0.10, 'up': 'W', 'down': 'S', 'left': 'A', 'right': 'D'}
+                    state['selected'] = 'wasd'
+                    state['bind_dir'] = None
+            redraw(force=True)
 
-            btn_style = {'bg': '#1b3152', 'fg': '#f1f5f9', 'activebackground': '#0284c7', 'activeforeground': '#ffffff',
-                         'relief': 'flat', 'bd': 0, 'padx': 7, 'pady': 3, 'font': ('Segoe UI', 8, 'bold'), 'cursor': 'hand2'}
-            tk.Button(toolbar, text='+ Chạm', command=add_tap, **btn_style).pack(side='left', padx=2, pady=4)
-            tk.Button(toolbar, text='+ Vuốt', command=add_swipe, **btn_style).pack(side='left', padx=2, pady=4)
-            tk.Button(toolbar, text='WASD', command=toggle_wasd, **btn_style).pack(side='left', padx=2, pady=4)
-            tk.Button(toolbar, text='MOBA', command=lambda: apply_preset('moba'), **btn_style).pack(side='left', padx=2, pady=4)
-            tk.Button(toolbar, text='FPS', command=lambda: apply_preset('fps'), **btn_style).pack(side='left', padx=2, pady=4)
-            tk.Button(toolbar, text='RPG', command=lambda: apply_preset('rpg'), **btn_style).pack(side='left', padx=2, pady=4)
-            tk.Button(
-                toolbar, text='✓ Lưu & Chơi', command=save_and_play,
-                bg='#0284c7', fg='#ffffff', activebackground='#0ea5e9', activeforeground='#ffffff',
-                relief='flat', bd=0, padx=9, pady=3, font=('Segoe UI', 8, 'bold'), cursor='hand2',
-            ).pack(side='left', padx=(6, 2), pady=4)
-            tk.Button(toolbar, text='✕', command=close_editor, **btn_style).pack(side='left', padx=(2, 6), pady=4)
+        def apply_preset(name):
+            with self.lock:
+                self.profile = _clone_preset(name)
+                state['selected'] = 'wasd' if self.profile.get('wasd') else None
+                state['bind_dir'] = None
+            redraw(force=True)
 
-            def on_canvas_down(event):
-                if not self.editing or not self.profile:
-                    return
-                w = max(1, canvas.winfo_width())
-                h = max(1, canvas.winfo_height())
-                # Check keys first
-                for item in reversed(self.profile.get('keys', [])):
-                    cx, cy = item['x'] * w, item['y'] * h
-                    if math.hypot(event.x - cx, event.y - cy) <= 26:
-                        state['selected'] = item['id']
-                        state['drag'] = ('key', item['id'])
-                        redraw(force=True)
-                        return
-                wasd = self.profile.get('wasd')
-                if wasd:
-                    cx, cy = wasd['x'] * w, wasd['y'] * h
-                    if math.hypot(event.x - cx, event.y - cy) <= 58:
-                        state['selected'] = 'wasd'
-                        state['drag'] = ('wasd', None)
-                        redraw(force=True)
-                        return
+        def save_and_play():
+            with self.lock:
+                pkg = self.active_package or '_default'
+                if self.profile:
+                    self.store.save(pkg, self.profile)
+                self.editing = False
+                self.manual_enabled = True
                 state['selected'] = None
-                state['drag'] = None
-                redraw(force=True)
+                state['bind_dir'] = None
+            redraw(force=True)
 
-            def on_canvas_drag(event):
-                if not self.editing or not state['drag'] or not self.profile:
+        def close_editor():
+            with self.lock:
+                self.editing = False
+                state['selected'] = None
+                state['bind_dir'] = None
+            redraw(force=True)
+
+        def delete_selected():
+            with self.lock:
+                if not self.profile:
                     return
-                w = max(1, canvas.winfo_width())
-                h = max(1, canvas.winfo_height())
-                nx = max(0.04, min(0.96, event.x / w))
-                ny = max(0.08, min(0.94, event.y / h))
-                kind, target = state['drag']
-                if kind == 'wasd' and self.profile.get('wasd'):
-                    self.profile['wasd']['x'] = round(nx, 4)
-                    self.profile['wasd']['y'] = round(ny, 4)
-                elif kind == 'key':
-                    for item in self.profile.get('keys', []):
-                        if item['id'] == target:
-                            item['x'] = round(nx, 4)
-                            item['y'] = round(ny, 4)
-                            break
-                redraw(force=True)
+                if state['selected'] == 'wasd':
+                    self.profile['wasd'] = None
+                elif isinstance(state['selected'], int):
+                    self.profile['keys'] = [k for k in self.profile.get('keys', []) if k['id'] != state['selected']]
+                state['selected'] = None
+                state['bind_dir'] = None
+            redraw(force=True)
 
-            def on_canvas_up(_event):
-                state['drag'] = None
+        def set_wasd_preset(up, left, down, right):
+            with self.lock:
+                if self.profile and self.profile.get('wasd'):
+                    self.profile['wasd'].update({'up': up, 'left': left, 'down': down, 'right': right})
+                    state['bind_dir'] = None
+            redraw(force=True)
 
-            def on_canvas_right_click(event):
-                if not self.editing or not self.profile:
+        def adjust_wasd_radius(delta):
+            with self.lock:
+                if self.profile and self.profile.get('wasd'):
+                    cur = float(self.profile['wasd'].get('radius', 0.10))
+                    self.profile['wasd']['radius'] = round(max(0.06, min(0.18, cur + delta)), 3)
+            redraw(force=True)
+
+        def set_key_action(action):
+            with self.lock:
+                item = find_selected_key()
+                if not item:
                     return
-                w = max(1, canvas.winfo_width())
-                h = max(1, canvas.winfo_height())
-                for item in reversed(self.profile.get('keys', [])):
-                    if math.hypot(event.x - item['x'] * w, event.y - item['y'] * h) <= 26:
-                        self.profile['keys'] = [k for k in self.profile['keys'] if k['id'] != item['id']]
-                        if state['selected'] == item['id']:
-                            state['selected'] = None
+                x, y = float(item['x']), float(item['y'])
+                if action == 'tap':
+                    item['type'] = 'tap'
+                    item.pop('tx', None)
+                    item.pop('ty', None)
+                    if str(item.get('label', '')).startswith('Vuốt'):
+                        item['label'] = 'Chạm'
+                else:
+                    item['type'] = 'swipe'
+                    offsets = {
+                        'left': (-0.18, 0.0, 'Vuốt ←'),
+                        'right': (0.18, 0.0, 'Vuốt →'),
+                        'up': (0.0, -0.16, 'Vuốt ↑'),
+                        'down': (0.0, 0.16, 'Vuốt ↓'),
+                    }
+                    dx, dy, lbl = offsets[action]
+                    item['tx'] = round(max(0.04, min(0.96, x + dx)), 4)
+                    item['ty'] = round(max(0.06, min(0.94, y + dy)), 4)
+                    item['label'] = lbl
+            redraw(force=True)
+
+        def refresh_setup_bar():
+            with self.lock:
+                editing = self.editing
+                sel = state['selected']
+                bdir = state['bind_dir']
+                wasd = (self.profile or {}).get('wasd') if sel == 'wasd' else None
+                item = find_selected_key()
+            sig = (editing, sel, bdir, json.dumps(wasd, sort_keys=True) if wasd else '', json.dumps(item, sort_keys=True) if item else '')
+            if sig == state['last_setup_sig']:
+                return
+            state['last_setup_sig'] = sig
+            for child in setup_bar.winfo_children():
+                child.destroy()
+            if not editing or (wasd is None and item is None):
+                setup_bar.place_forget()
+                return
+
+            if wasd is not None:
+                tk.Label(setup_bar, text='Di chuyển 4 hướng:', bg='#0c182c', fg='#6ee7b7', font=('Segoe UI', 8, 'bold')).pack(side='left', padx=(8, 4), pady=4)
+                for dkey, dlabel in (('up', 'Lên'), ('left', 'Trái'), ('down', 'Xuống'), ('right', 'Phải')):
+                    val = _display_key(wasd.get(dkey, {'up': 'W', 'left': 'A', 'down': 'S', 'right': 'D'}[dkey]))
+                    is_wait = bdir == dkey
+                    txt = f'{dlabel}: [Nhấn phím…]' if is_wait else f'{dlabel}: [{val}]'
+                    bg = '#0284c7' if is_wait else '#172b47'
+                    tk.Button(
+                        setup_bar, text=txt, bg=bg, fg='#ffffff', activebackground='#0ea5e9', activeforeground='#ffffff',
+                        relief='flat', bd=0, padx=6, pady=2, font=('Segoe UI', 8, 'bold'), cursor='hand2',
+                        command=lambda dk=dkey: _select_wasd_dir(dk),
+                    ).pack(side='left', padx=2, pady=4)
+                tk.Button(setup_bar, text='WASD', command=lambda: set_wasd_preset('W', 'A', 'S', 'D'), **sub_btn).pack(side='left', padx=(6, 2), pady=4)
+                tk.Button(setup_bar, text='↑←↓→', command=lambda: set_wasd_preset('UP', 'LEFT', 'DOWN', 'RIGHT'), **sub_btn).pack(side='left', padx=2, pady=4)
+                tk.Button(setup_bar, text='Cỡ -', command=lambda: adjust_wasd_radius(-0.02), **sub_btn).pack(side='left', padx=(6, 1), pady=4)
+                tk.Button(setup_bar, text='+', command=lambda: adjust_wasd_radius(0.02), **sub_btn).pack(side='left', padx=(1, 4), pady=4)
+                tk.Button(setup_bar, text='✕ Xóa', command=delete_selected, bg='#7f1d1d', fg='#fecaca', activebackground='#b91c1c', activeforeground='#ffffff', relief='flat', bd=0, padx=6, pady=2, font=('Segoe UI', 8, 'bold'), cursor='hand2').pack(side='left', padx=(2, 8), pady=4)
+            elif item is not None:
+                kdisp = _display_key(item.get('key', '?'))
+                tk.Label(setup_bar, text=f'Phím: [{kdisp}] (gõ phím bất kỳ để đổi)', bg='#0c182c', fg='#7dd3fc', font=('Segoe UI', 8, 'bold')).pack(side='left', padx=(8, 6), pady=4)
+                is_tap = item.get('type') != 'swipe'
+                tk.Button(setup_bar, text='Chạm', bg='#0284c7' if is_tap else '#172b47', fg='#ffffff', relief='flat', bd=0, padx=6, pady=2, font=('Segoe UI', 8, 'bold'), cursor='hand2', command=lambda: set_key_action('tap')).pack(side='left', padx=2, pady=4)
+                for act, lbl in (('left', '← Vuốt Trái'), ('right', '→ Phải'), ('up', '↑ Lên'), ('down', '↓ Xuống')):
+                    tk.Button(setup_bar, text=lbl, command=lambda a=act: set_key_action(a), **sub_btn).pack(side='left', padx=2, pady=4)
+                tk.Button(setup_bar, text='✕ Xóa', command=delete_selected, bg='#7f1d1d', fg='#fecaca', activebackground='#b91c1c', activeforeground='#ffffff', relief='flat', bd=0, padx=6, pady=2, font=('Segoe UI', 8, 'bold'), cursor='hand2').pack(side='left', padx=(6, 8), pady=4)
+
+            setup_bar.place(relx=0.5, y=42, anchor='n')
+
+        def _select_wasd_dir(dkey):
+            state['bind_dir'] = dkey
+            refresh_setup_bar()
+            win.focus_force()
+
+        tk.Button(toolbar, text='+ Chạm', command=add_tap, **btn_style).pack(side='left', padx=2, pady=4)
+        tk.Button(toolbar, text='+ Vuốt', command=add_swipe, **btn_style).pack(side='left', padx=2, pady=4)
+        tk.Button(toolbar, text='Di chuyển', command=toggle_wasd, **btn_style).pack(side='left', padx=2, pady=4)
+        tk.Button(toolbar, text='MOBA', command=lambda: apply_preset('moba'), **btn_style).pack(side='left', padx=2, pady=4)
+        tk.Button(toolbar, text='FPS', command=lambda: apply_preset('fps'), **btn_style).pack(side='left', padx=2, pady=4)
+        tk.Button(toolbar, text='RPG', command=lambda: apply_preset('rpg'), **btn_style).pack(side='left', padx=2, pady=4)
+        tk.Button(
+            toolbar, text='✓ Lưu & Chơi', command=save_and_play,
+            bg='#0284c7', fg='#ffffff', activebackground='#0ea5e9', activeforeground='#ffffff',
+            relief='flat', bd=0, padx=9, pady=3, font=('Segoe UI', 8, 'bold'), cursor='hand2',
+        ).pack(side='left', padx=(6, 2), pady=4)
+        tk.Button(toolbar, text='✕', command=close_editor, **btn_style).pack(side='left', padx=(2, 6), pady=4)
+
+        def on_canvas_down(event):
+            if not self.editing or not self.profile:
+                return
+            w = max(1, canvas.winfo_width())
+            h = max(1, canvas.winfo_height())
+            # Check swipe arrow endpoints first so user can drag swipe target cleanly
+            for item in reversed(self.profile.get('keys', [])):
+                if item.get('type') == 'swipe':
+                    tx, ty = _swipe_target(item)
+                    if math.hypot(event.x - tx * w, event.y - ty * h) <= 18:
+                        state['selected'] = item['id']
+                        state['bind_dir'] = None
+                        state['drag'] = ('swipe_end', item['id'])
                         redraw(force=True)
                         return
-
-            def on_key_press(event):
-                if not self.editing:
-                    return
-                sym = (event.keysym or '').upper()
-                if sym == 'ESCAPE':
-                    close_editor()
-                    return
-                if not state['selected'] or state['selected'] == 'wasd':
-                    return
-                if sym in ('DELETE', 'BACKSPACE'):
-                    self.profile['keys'] = [k for k in self.profile['keys'] if k['id'] != state['selected']]
-                    state['selected'] = None
+            # Check key circles
+            for item in reversed(self.profile.get('keys', [])):
+                cx, cy = item['x'] * w, item['y'] * h
+                if math.hypot(event.x - cx, event.y - cy) <= 26:
+                    state['selected'] = item['id']
+                    state['bind_dir'] = None
+                    state['drag'] = ('key', item['id'])
                     redraw(force=True)
                     return
-                if sym == 'SPACE':
-                    kname = 'SPACE'
-                elif sym == 'TAB':
-                    kname = 'TAB'
-                elif sym in ('SHIFT_L', 'SHIFT_R'):
-                    kname = 'SHIFT'
-                elif len(sym) == 1 and sym in VK_MAP:
-                    kname = sym
-                else:
+            # Check 4-way movement joystick
+            wasd = self.profile.get('wasd')
+            if wasd:
+                cx, cy = wasd['x'] * w, wasd['y'] * h
+                if math.hypot(event.x - cx, event.y - cy) <= 58:
+                    state['selected'] = 'wasd'
+                    state['bind_dir'] = None
+                    state['drag'] = ('wasd', None)
+                    redraw(force=True)
                     return
+            state['selected'] = None
+            state['bind_dir'] = None
+            state['drag'] = None
+            redraw(force=True)
+
+        def on_canvas_drag(event):
+            if not self.editing or not state['drag'] or not self.profile:
+                return
+            w = max(1, canvas.winfo_width())
+            h = max(1, canvas.winfo_height())
+            nx = max(0.04, min(0.96, event.x / w))
+            ny = max(0.08, min(0.94, event.y / h))
+            kind, target = state['drag']
+            if kind == 'wasd' and self.profile.get('wasd'):
+                self.profile['wasd']['x'] = round(nx, 4)
+                self.profile['wasd']['y'] = round(ny, 4)
+            elif kind == 'key':
+                for item in self.profile.get('keys', []):
+                    if item['id'] == target:
+                        if item.get('type') == 'swipe':
+                            tx, ty = _swipe_target(item)
+                            dx, dy = tx - float(item['x']), ty - float(item['y'])
+                            item['tx'] = round(max(0.04, min(0.96, nx + dx)), 4)
+                            item['ty'] = round(max(0.06, min(0.94, ny + dy)), 4)
+                        item['x'] = round(nx, 4)
+                        item['y'] = round(ny, 4)
+                        break
+            elif kind == 'swipe_end':
+                for item in self.profile.get('keys', []):
+                    if item['id'] == target:
+                        item['tx'] = round(nx, 4)
+                        item['ty'] = round(ny, 4)
+                        break
+            redraw(force=True)
+
+        def on_canvas_up(_event):
+            state['drag'] = None
+
+        def on_canvas_right_click(event):
+            if not self.editing or not self.profile:
+                return
+            w = max(1, canvas.winfo_width())
+            h = max(1, canvas.winfo_height())
+            for item in reversed(self.profile.get('keys', [])):
+                if math.hypot(event.x - item['x'] * w, event.y - item['y'] * h) <= 26:
+                    self.profile['keys'] = [k for k in self.profile['keys'] if k['id'] != item['id']]
+                    if state['selected'] == item['id']:
+                        state['selected'] = None
+                    redraw(force=True)
+                    return
+
+        def on_key_press(event):
+            if not self.editing or not self.profile:
+                return
+            sym = (event.keysym or '').upper()
+            if sym == 'ESCAPE':
+                if state['bind_dir']:
+                    state['bind_dir'] = None
+                    refresh_setup_bar()
+                else:
+                    close_editor()
+                return
+            if not state['selected']:
+                return
+            if sym in ('DELETE', 'BACKSPACE') and not state['bind_dir']:
+                delete_selected()
+                return
+            kname = _keysym_to_vk_name(event.keysym)
+            if not kname:
+                return
+            if state['selected'] == 'wasd' and state['bind_dir'] and self.profile.get('wasd'):
+                self.profile['wasd'][state['bind_dir']] = kname
+                state['bind_dir'] = None
+                redraw(force=True)
+                return
+            if isinstance(state['selected'], int):
                 for item in self.profile.get('keys', []):
                     if item['id'] == state['selected']:
                         item['key'] = kname
                         break
                 redraw(force=True)
 
-            canvas.bind('<Button-1>', on_canvas_down)
-            canvas.bind('<B1-Motion>', on_canvas_drag)
-            canvas.bind('<ButtonRelease-1>', on_canvas_up)
-            canvas.bind('<Button-3>', on_canvas_right_click)
-            root.bind('<Key>', on_key_press)
+        canvas.bind('<Button-1>', on_canvas_down)
+        canvas.bind('<B1-Motion>', on_canvas_drag)
+        canvas.bind('<ButtonRelease-1>', on_canvas_up)
+        canvas.bind('<Button-3>', on_canvas_right_click)
+        win.bind('<Key>', on_key_press)
 
-            def redraw(force=False):
-                with self.lock:
-                    prof = self.profile
-                    editing = self.editing
-                    show = self.show_badges and (editing or (prof is not None and self.manual_enabled))
-                    sel = state['selected']
-                    w = canvas.winfo_width()
-                    h = canvas.winfo_height()
-                    sig = (show, editing, sel, w, h, json.dumps(prof, sort_keys=True) if prof else '')
-                if not force and sig == state['last_sig']:
-                    return
-                state['last_sig'] = sig
-                canvas.delete('all')
-                if not show or not prof or w < 80 or h < 80:
-                    return
-                if editing:
-                    canvas.create_rectangle(2, 2, w - 2, h - 2, outline='#22d3ee', width=2)
-                    canvas.create_text(
-                        w / 2, h - 18,
-                        text='Kéo thả nút ảo · Bấm chọn rồi gõ phím để đổi · Chuột phải để xóa · F1 tạm dừng khi chat',
-                        fill='#bae6fd', font=('Segoe UI', 9, 'bold'),
+        def redraw(force=False):
+            with self.lock:
+                prof = self.profile
+                editing = self.editing
+                show = self.show_badges and (editing or (prof is not None and self.manual_enabled))
+                sel = state['selected']
+                bdir = state['bind_dir']
+                w = canvas.winfo_width()
+                h = canvas.winfo_height()
+                sig = (show, editing, sel, bdir, w, h, json.dumps(prof, sort_keys=True) if prof else '')
+            refresh_setup_bar()
+            if not force and sig == state['last_sig']:
+                return
+            state['last_sig'] = sig
+            canvas.delete('all')
+            if not show or not prof or w < 80 or h < 80:
+                return
+            if editing:
+                canvas.create_rectangle(2, 2, w - 2, h - 2, outline='#22d3ee', width=2)
+                canvas.create_text(
+                    w / 2, h - 18,
+                    text='Bấm vào nút để setup phím & hướng vuốt · Kéo thả vị trí · F1 tạm dừng khi chat · F2 ẩn/hiện',
+                    fill='#bae6fd', font=('Segoe UI', 9, 'bold'),
+                )
+            wasd = prof.get('wasd')
+            if wasd:
+                cx, cy = wasd['x'] * w, wasd['y'] * h
+                rad = max(36, min(88, int(round(float(wasd.get('radius', 0.10)) * 520))))
+                outline = '#34d399' if sel == 'wasd' else '#7dd3fc'
+                canvas.create_oval(cx - rad, cy - rad, cx + rad, cy + rad, fill='#0c1b33', outline=outline, width=2.4 if sel == 'wasd' else 1.8)
+                canvas.create_oval(cx - 13, cy - 13, cx + 13, cy + 13, fill='#0284c7', outline='#e0f2fe', width=1.5)
+                off = max(24, rad - 16)
+                dirs = (
+                    (_display_key(wasd.get('up', 'W')), 0, -off),
+                    (_display_key(wasd.get('down', 'S')), 0, off),
+                    (_display_key(wasd.get('left', 'A')), -off, 0),
+                    (_display_key(wasd.get('right', 'D')), off, 0),
+                )
+                for lbl, ox, oy in dirs:
+                    canvas.create_text(cx + ox, cy + oy, text=lbl, fill='#ffffff', font=('Segoe UI', 9, 'bold'))
+            for item in prof.get('keys', []):
+                cx, cy = item['x'] * w, item['y'] * h
+                r = 22
+                is_sel = sel == item['id']
+                is_swipe = item.get('type') == 'swipe'
+                if is_swipe:
+                    tx, ty = _swipe_target(item)
+                    ex, ey = tx * w, ty * h
+                    canvas.create_line(
+                        cx, cy, ex, ey,
+                        fill='#34d399' if is_sel else '#c084fc',
+                        width=3 if is_sel else 2.2,
+                        arrow=tk.LAST,
+                        arrowshape=(11, 13, 5),
                     )
-                wasd = prof.get('wasd')
-                if wasd:
-                    cx, cy = wasd['x'] * w, wasd['y'] * h
-                    r = 52
-                    outline = '#22d3ee' if sel == 'wasd' else '#7dd3fc'
-                    canvas.create_oval(cx - r, cy - r, cx + r, cy + r, fill='#0c1b33', outline=outline, width=2)
-                    canvas.create_oval(cx - 14, cy - 14, cx + 14, cy + 14, fill='#0284c7', outline='#e0f2fe', width=1.5)
-                    for lbl, ox, oy in (('W', 0, -36), ('S', 0, 36), ('A', -36, 0), ('D', 36, 0)):
-                        canvas.create_text(cx + ox, cy + oy, text=lbl, fill='#ffffff', font=('Segoe UI', 9, 'bold'))
-                for item in prof.get('keys', []):
-                    cx, cy = item['x'] * w, item['y'] * h
-                    r = 22
-                    is_sel = sel == item['id']
-                    outline = '#22d3ee' if is_sel else ('#c084fc' if item.get('type') == 'swipe' else '#7dd3fc')
-                    dash = (4, 3) if item.get('type') == 'swipe' else None
-                    canvas.create_oval(
-                        cx - r, cy - r, cx + r, cy + r,
-                        fill='#102342', outline=outline, width=2.5 if is_sel else 1.8, dash=dash,
-                    )
-                    canvas.create_text(cx, cy - 3, text=str(item.get('key', '?')), fill='#ffffff', font=('Segoe UI', 9, 'bold'))
-                    if item.get('label'):
-                        canvas.create_text(cx, cy + 10, text=str(item['label'])[:8], fill='#7dd3fc', font=('Segoe UI', 7))
-
-            def tick_overlay():
-                if self.stop_event.is_set() or not self.machine.running:
-                    root.destroy()
-                    return
-                hwnd = self.machine.window_handle()
-                rect = _emulator_screen_rect(hwnd) if hwnd else None
-                ov_hwnd = 0
-                if IS_WINDOWS:
-                    with contextlib.suppress(Exception):
-                        ov_hwnd = USER32.GetParent(root.winfo_id()) or root.winfo_id()
-                fg = USER32.GetForegroundWindow() if IS_WINDOWS else 0
-                with self.lock:
-                    editing = self.editing
-                    prof = self.profile
-                    in_grace = time.monotonic() < self.edit_grace_until
-                    is_focused = (not IS_WINDOWS) or (fg in (hwnd, ov_hwnd)) or (editing and in_grace)
-                    visible = (
-                        rect is not None
-                        and is_focused
-                        and (editing or (prof is not None and self.manual_enabled and self.show_badges))
-                    )
-                    pkg = self.active_package or 'Mặc định'
-                if not visible:
-                    if root.state() != 'withdrawn':
-                        root.withdraw()
-                    root.after(120, tick_overlay)
-                    return
-
-                x, y, w, h = rect
-                if root.state() == 'withdrawn':
-                    root.deiconify()
-                if state['last_rect'] != rect:
-                    root.geometry(f'{w}x{h}+{x}+{y}')
-                    state['last_rect'] = rect
-                if state['last_edit'] != editing:
-                    self._apply_click_through(root, click_through=not editing)
-                    root.attributes('-alpha', 0.92 if editing else float((prof or {}).get('opacity', 0.75)))
                     if editing:
-                        pkg_var.set(f'⌨ {pkg[-26:]}')
-                        toolbar.place(relx=0.5, y=8, anchor='n')
-                        root.focus_force()
-                    else:
-                        toolbar.place_forget()
-                    state['last_edit'] = editing
-                redraw(force=False)
-                root.after(60, tick_overlay)
+                        canvas.create_oval(ex - 7, ey - 7, ex + 7, ey + 7, fill='#a855f7', outline='#f5d0fe', width=1.5)
+                outline = '#34d399' if is_sel else ('#c084fc' if is_swipe else '#7dd3fc')
+                dash = (4, 3) if is_swipe else None
+                canvas.create_oval(
+                    cx - r, cy - r, cx + r, cy + r,
+                    fill='#102342', outline=outline, width=2.6 if is_sel else 1.8, dash=dash,
+                )
+                canvas.create_text(cx, cy - 3, text=_display_key(item.get('key', '?')), fill='#ffffff', font=('Segoe UI', 9, 'bold'))
+                if item.get('label'):
+                    canvas.create_text(cx, cy + 10, text=str(item['label'])[:8], fill='#7dd3fc', font=('Segoe UI', 7))
 
-            root.after(50, tick_overlay)
-            root.mainloop()
-        finally:
-            self._overlay_running = False
+        def cleanup():
+            if not state['closed']:
+                state['closed'] = True
+                self._overlay_running = False
+                with contextlib.suppress(Exception):
+                    win.destroy()
+
+        def tick_overlay():
+            if state['closed'] or self.stop_event.is_set() or not self.machine.running:
+                cleanup()
+                return
+            hwnd = self.machine.window_handle()
+            rect = _emulator_screen_rect(hwnd) if hwnd else None
+            ov_hwnd = 0
+            if IS_WINDOWS:
+                with contextlib.suppress(Exception):
+                    ov_hwnd = USER32.GetParent(win.winfo_id()) or win.winfo_id()
+            fg = USER32.GetForegroundWindow() if IS_WINDOWS else 0
+            with self.lock:
+                editing = self.editing
+                prof = self.profile
+                in_grace = time.monotonic() < self.edit_grace_until
+                is_focused = (not IS_WINDOWS) or (fg in (hwnd, ov_hwnd)) or (editing and in_grace)
+                visible = (
+                    rect is not None
+                    and is_focused
+                    and (editing or (prof is not None and self.manual_enabled and self.show_badges))
+                )
+                pkg = self.active_package or 'Mặc định'
+            if not visible:
+                if win.state() != 'withdrawn':
+                    win.withdraw()
+                win.after(120, tick_overlay)
+                return
+
+            x, y, w, h = rect
+            if win.state() == 'withdrawn':
+                win.deiconify()
+            if state['last_rect'] != rect:
+                win.geometry(f'{w}x{h}+{x}+{y}')
+                state['last_rect'] = rect
+            if state['last_edit'] != editing:
+                self._apply_click_through(win, click_through=not editing)
+                win.attributes('-alpha', 0.92 if editing else float((prof or {}).get('opacity', 0.75)))
+                if editing:
+                    pkg_lbl.configure(text=f'⌨ {pkg[-26:]}')
+                    toolbar.place(relx=0.5, y=6, anchor='n')
+                    win.focus_force()
+                else:
+                    toolbar.place_forget()
+                    setup_bar.place_forget()
+                state['last_edit'] = editing
+            redraw(force=False)
+            win.after(60, tick_overlay)
+
+        win.after(50, tick_overlay)
+        return cleanup
 
     def stop(self):
         self.stop_event.set()
         self.touch.release_all()
         self.touch.close()
+        _OVERLAY_HOST.detach(self)
+
+
+class _TkOverlayHost:
+    """Single dedicated Tk thread owning one hidden root and Toplevel overlays for all machines.
+    Eliminates tcl86t.dll multi-thread crashes (0x80000003) when using Keymapper across multiple VMs.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._queue = queue.Queue()
+        self._started = False
+        self._thread = None
+        self._cleanups = {}
+
+    def _ensure_started(self):
+        if not IS_WINDOWS or tk is None:
+            return False
+        with self._lock:
+            if not self._started:
+                self._started = True
+                self._thread = threading.Thread(target=self._run_loop, daemon=True)
+                self._thread.start()
+            return True
+
+    def attach(self, session):
+        if self._ensure_started():
+            self._queue.put(('attach', session))
+
+    def detach(self, session):
+        if self._started:
+            self._queue.put(('detach', session))
+
+    def shutdown(self):
+        with self._lock:
+            t = self._thread
+            started = self._started
+        if started:
+            self._queue.put(('quit', None))
+            if t is not None and t is not threading.current_thread():
+                t.join(timeout=1.5)
+
+    def _run_loop(self):
+        root = None
+        try:
+            root = tk.Tk()
+            root.withdraw()
+
+            def pump():
+                while True:
+                    try:
+                        cmd, sess = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if cmd == 'quit':
+                        for cb in list(self._cleanups.values()):
+                            with contextlib.suppress(Exception):
+                                cb()
+                        self._cleanups.clear()
+                        gc.collect()
+                        with contextlib.suppress(Exception):
+                            root.quit()
+                        return
+                    sid = id(sess)
+                    if cmd == 'attach':
+                        old = self._cleanups.pop(sid, None)
+                        if old:
+                            with contextlib.suppress(Exception):
+                                old()
+                        if not sess.stop_event.is_set() and sess.machine.running:
+                            with contextlib.suppress(Exception):
+                                self._cleanups[sid] = sess._build_overlay_window(root)
+                    elif cmd == 'detach':
+                        cb = self._cleanups.pop(sid, None)
+                        if cb:
+                            with contextlib.suppress(Exception):
+                                cb()
+                root.after(40, pump)
+
+            root.after(20, pump)
+            root.mainloop()
+        finally:
+            self._cleanups.clear()
+            if root is not None:
+                with contextlib.suppress(Exception):
+                    root.destroy()
+                if getattr(tk, '_default_root', None) is root:
+                    tk._default_root = None
+                root = None
+            gc.collect()
+            with self._lock:
+                self._started = False
+                self._thread = None
+
+
+_OVERLAY_HOST = _TkOverlayHost()
 
 
 class KeymapManager:
@@ -918,3 +1260,4 @@ class KeymapManager:
             self.sessions.clear()
         for sess in all_sess:
             sess.stop()
+        _OVERLAY_HOST.shutdown()

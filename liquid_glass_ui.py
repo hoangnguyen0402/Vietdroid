@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -338,6 +339,21 @@ HTML_TEMPLATE = r'''<!doctype html>
       font-size: 12.5px;
     }
     .banner-strip.is-visible { display: flex; }
+    .banner-strip.is-error {
+      background: linear-gradient(135deg, rgba(239, 68, 68, 0.18), rgba(185, 28, 28, 0.14)) !important;
+      border-color: rgba(248, 113, 113, 0.52) !important;
+    }
+    .banner-strip.is-error #bannerTitle { color: #fecaca !important; }
+    .banner-strip.is-error #bannerDetail { color: #fca5a5 !important; }
+    .drawer-status-line.is-error {
+      color: #fca5a5 !important;
+      font-weight: 600;
+      padding: 6px 10px;
+      border-radius: 10px;
+      background: rgba(239, 68, 68, 0.15);
+      border: 1px solid rgba(248, 113, 113, 0.44);
+    }
+    .field-hint.is-error { color: #f87171 !important; font-weight: 600; }
     .banner-progress-wrap {
       flex: 1;
       display: flex;
@@ -827,7 +843,7 @@ HTML_TEMPLATE = r'''<!doctype html>
 
                 <div class="two-col">
                   <div class="field-block">
-                    <label class="field-label">Hiệu năng</label>
+                    <label id="newProfileLabel" class="field-label">Hiệu năng</label>
                     <select id="newProfile" class="glass-input">
                       <option value="Siêu nhẹ">Siêu nhẹ · 2C · 2GB</option>
                       <option value="Mượt" selected>Mượt · 4C · 3GB</option>
@@ -845,12 +861,13 @@ HTML_TEMPLATE = r'''<!doctype html>
                     </select>
                   </div>
                 </div>
+                <p id="createConfigHint" class="field-hint" style="margin-top:-4px;"></p>
 
                 <div class="field-block">
                   <label class="field-label">Đồ họa</label>
                   <select id="newGraphics" class="glass-input">
                     <option value="GPU của máy" selected>GPU của máy (OpenGL ổn định)</option>
-                    <option value="DirectX (ANGLE)">DirectX (ANGLE — Windows, ít lag treo lâu)</option>
+                    <option value="DirectX (ANGLE)">DirectX (ANGLE — SwANGLE ổn định, ít lag)</option>
                     <option value="Tự động">Tự động</option>
                     <option value="GPU của máy (Vulkan)">GPU của máy (Vulkan)</option>
                     <option value="Tương thích (OpenGL)">Tương thích (OpenGL)</option>
@@ -863,9 +880,12 @@ HTML_TEMPLATE = r'''<!doctype html>
                     <span>Âm thanh</span>
                     <button id="newToggleAudio" type="button" class="toggle-track is-on"><span class="toggle-thumb"></span></button>
                   </div>
-                  <div class="mini-toggle">
+                  <div id="newRootWrap" class="mini-toggle">
                     <span>Bật Root sẵn</span>
                     <button id="newToggleRoot" type="button" class="toggle-track"><span class="toggle-thumb"></span></button>
+                  </div>
+                  <div id="newTvRemoteNote" class="mini-toggle" style="display:none;color:#7dd3fc;font-size:11px;justify-content:flex-start;gap:6px;">
+                    <span>🎮 Điều khiển TV: Phím mũi tên · Enter · Esc</span>
                   </div>
                 </div>
 
@@ -943,9 +963,52 @@ HTML_TEMPLATE = r'''<!doctype html>
       'Chơi game': '6 nhân CPU · 4 GB RAM · 60 Hz — Hiệu năng cao, ưu tiên FPS ổn định cho game và app nặng.',
       'Tối đa': 'Dùng tối đa CPU / RAM khả dụng · 120 Hz — Dành cho máy cấu hình mạnh cần tốc độ tối đa.'
     };
+    const TV_PROFILE_HINTS = {
+      'Siêu nhẹ': 'TV HD 720p (1280×720) · 2 nhân · 2 GB RAM — Nhẹ máy, đủ xem YouTube, VTVgo, IPTV mượt.',
+      'Mượt': 'TV Chuẩn HD 720p (1280×720 · 45 Hz) · 4 nhân · 3 GB RAM — Cân bằng mượt mà cho Android TV / Google TV.',
+      'Chơi game': 'TV Full HD 1080p (1920×1080 · 60 Hz) · 6 nhân · 4 GB RAM — Sắc nét 1080p cho phim chất lượng cao.',
+      'Tối đa': 'TV 4K / Độ phân giải gốc của dòng TV · Tối đa CPU/RAM — Sắc nét cao nhất (cần máy tính khỏe).'
+    };
+    const TABLET_PROFILE_HINTS = {
+      'Siêu nhẹ': 'Tablet ngang 1024p · 2 nhân · 2 GB RAM — Nhẹ máy, đọc báo/xem phim tiết kiệm RAM.',
+      'Mượt': 'Tablet ngang 1280p · 4 nhân · 3 GB RAM · 45 Hz — Mượt mà, kích hoạt đủ giao diện chia 2 cột Tablet.',
+      'Chơi game': 'Tablet Full HD 1920p · 6 nhân · 4 GB RAM · 60 Hz — Sắc nét, ưu tiên FPS cao cho game màn hình lớn.',
+      'Tối đa': 'Độ phân giải gốc của Tablet · Tối đa CPU / RAM · 120 Hz — Trải nghiệm đẹp và nhanh nhất.'
+    };
+    const PROFILE_OPTIONS_BY_KIND = {
+      phone: [
+        ['Siêu nhẹ', 'Siêu nhẹ · 2 nhân · 2 GB RAM'],
+        ['Mượt', 'Mượt · 4 nhân · 3 GB RAM · 45 Hz'],
+        ['Chơi game', 'Chơi game · 6 nhân · 4 GB RAM · 60 Hz'],
+        ['Tối đa', 'Tối đa · Toàn bộ CPU / RAM / 120 Hz']
+      ],
+      tablet: [
+        ['Siêu nhẹ', 'Tablet Nhẹ · 1024p · 2 nhân · 2 GB'],
+        ['Mượt', 'Tablet Mượt · 1280p · 4 nhân · 3 GB'],
+        ['Chơi game', 'Tablet Full HD · 1920p · 60 Hz · 4 GB'],
+        ['Tối đa', 'Tablet Tối đa · Độ phân giải gốc · 120 Hz']
+      ],
+      tv: [
+        ['Siêu nhẹ', 'TV Tiết kiệm · HD 720p · 2 nhân · 2 GB'],
+        ['Mượt', 'TV Chuẩn HD · 1280×720 · 4 nhân · 3 GB'],
+        ['Chơi game', 'TV Full HD · 1920×1080 · 60 Hz · 4 GB'],
+        ['Tối đa', 'TV 4K / Tối đa · Độ phân giải gốc TV']
+      ]
+    };
+    function profileOptionsHtml(cat, selectedVal) {
+      const kind = catGroup(cat);
+      const opts = PROFILE_OPTIONS_BY_KIND[kind] || PROFILE_OPTIONS_BY_KIND.phone;
+      return opts.map(([val, lbl]) => `<option value="${val}" ${selectedVal === val ? 'selected' : ''}>${lbl}</option>`).join('');
+    }
+    function profileHintText(cat, prof) {
+      const kind = catGroup(cat);
+      if (kind === 'tv') return TV_PROFILE_HINTS[prof] || PROFILE_HINTS[prof] || '';
+      if (kind === 'tablet') return TABLET_PROFILE_HINTS[prof] || PROFILE_HINTS[prof] || '';
+      return PROFILE_HINTS[prof] || '';
+    }
     const GRAPHICS_HINTS = {
       'GPU của máy': 'Dùng card đồ họa máy tính qua OpenGL — Mượt và ổn định nhất, tránh lỗi treo game/màn hình trắng.',
-      'DirectX (ANGLE)': 'Dùng DirectX trên Windows — Ít rò rỉ VRAM và đỡ lag dần khi treo game dài giờ trên Intel UHD / laptop.',
+      'DirectX (ANGLE)': 'Dùng ANGLE (SwANGLE) — Ổn định, hạn chế lỗi driver GPU & đỡ lag dần khi treo máy dài giờ.',
       'Tự động': 'Để Android Emulator tự chọn chế độ đồ họa phù hợp với phần cứng máy tính.',
       'GPU của máy (Vulkan)': 'Bật thêm Vulkan cho game 3D mới (nếu gặp lỗi đen/treo trên một số card NVIDIA hãy đổi lại OpenGL).',
       'Tương thích (OpenGL)': 'Chế độ tương thích OpenGL — Dùng khi driver GPU cũ hoặc gặp lỗi hiển thị nhẹ.',
@@ -967,6 +1030,8 @@ HTML_TEMPLATE = r'''<!doctype html>
     let createCat = 'phone';
     let createModelId = '';
     let createLocation = '';
+    let createDriveLabel = '';
+    let createDriveFreeGb = 0;
     let newAudioOn = true;
     let newRootOn = false;
     let proxyStatusMap = {};
@@ -988,9 +1053,16 @@ HTML_TEMPLATE = r'''<!doctype html>
       return (cat === 'android_tv' || cat === 'google_tv') ? 'tv' : cat;
     }
 
+    function isAlertText(text) {
+      const s = String(text || '').toLowerCase();
+      return /⚠|lỗi|cảnh báo|không đủ|không thể|không tìm|không tạo|không kiểm tra|thất bại|thoát do lỗi|chưa khởi động|chưa cài|chưa lưu|chưa xóa|chưa dừng|chưa tạo|chưa mở|chưa có|chậm phản hồi|hỏng|ngắt kết nối|thiếu|hãy chọn|nhập host/.test(s);
+    }
+
     function showModal({ title, desc, inputVal, placeholder, buttons }) {
       const bd = document.getElementById('modalBackdrop');
-      document.getElementById('modalTitle').textContent = title || 'VietDroid';
+      const tEl = document.getElementById('modalTitle');
+      tEl.textContent = title || 'VietDroid';
+      tEl.style.color = isAlertText(title) ? '#f87171' : '#ffffff';
       document.getElementById('modalDesc').textContent = desc || '';
       const inp = document.getElementById('modalInput');
       if (inputVal !== undefined) {
@@ -1025,6 +1097,8 @@ HTML_TEMPLATE = r'''<!doctype html>
       if (toCreate && STATE) {
         document.getElementById('newMachineName').value = `Máy ${STATE.next_index}`;
         createLocation = STATE.default_create_dir || '';
+        createDriveLabel = STATE.create_drive_label || '';
+        createDriveFreeGb = STATE.create_drive_free_gb || 0;
         document.getElementById('createLocText').textContent = createLocation;
         document.getElementById('newProfile').value = STATE.recommended_profile || 'Mượt';
         renderCreateCategories();
@@ -1043,6 +1117,7 @@ HTML_TEMPLATE = r'''<!doctype html>
 
       if (setup && setup.active) {
         strip.classList.add('is-visible');
+        strip.classList.remove('is-error');
         document.getElementById('bannerTitle').textContent = setup.title || 'Đang tải thành phần Android 14…';
         document.getElementById('bannerDetail').textContent = setup.detail || '';
         document.getElementById('bannerPercent').textContent = `${Math.round(setup.percent || 0)}%`;
@@ -1054,6 +1129,7 @@ HTML_TEMPLATE = r'''<!doctype html>
         closeBtn.style.display = 'none';
       } else if (notice && notice.text) {
         strip.classList.add('is-visible');
+        strip.classList.toggle('is-error', isAlertText((notice.title || '') + ' ' + (notice.text || '')));
         document.getElementById('bannerTitle').textContent = notice.title || 'Thông báo';
         document.getElementById('bannerDetail').textContent = notice.text;
         document.getElementById('bannerPercent').textContent = '';
@@ -1067,7 +1143,7 @@ HTML_TEMPLATE = r'''<!doctype html>
         }
         closeBtn.style.display = 'inline-flex';
       } else {
-        strip.classList.remove('is-visible');
+        strip.classList.remove('is-visible', 'is-error');
       }
     }
 
@@ -1081,7 +1157,7 @@ HTML_TEMPLATE = r'''<!doctype html>
       document.getElementById('sdkPathLabel').textContent = STATE.sdk_path || '';
       document.getElementById('versionLabel').textContent = `v${STATE.version || ''}`;
       document.getElementById('footerStatus').textContent = STATE.sdk_installed ? '● Sẵn sàng' : '● Chưa cài Android 14';
-      document.getElementById('footerStatus').style.color = STATE.sdk_installed ? '#6ee7b7' : '#fcd34d';
+      document.getElementById('footerStatus').style.color = STATE.sdk_installed ? '#6ee7b7' : '#f87171';
 
       // Avoid clobbering focused inputs during background polling
       const activeEl = document.activeElement;
@@ -1159,11 +1235,11 @@ HTML_TEMPLATE = r'''<!doctype html>
               <div class="glass-drawer">
                 <div class="drawer-actions">
                   <div class="drawer-actions-left">
-                    <button data-act="playstore" data-mid="${m.index}" ${(!m.running || m.busy) ? 'disabled' : ''} class="glass-pill">▶ Mở CH Play</button>
-                    <button data-act="apk" data-mid="${m.index}" ${(!m.running || m.busy) ? 'disabled' : ''} class="glass-pill">↓ Cài APK</button>
+                    ${!(m.root_mode && !m.is_tv) ? `<button data-act="playstore" data-mid="${m.index}" ${(!m.running || !m.booted || m.busy) ? 'disabled' : ''} class="glass-pill" title="${(!m.running || !m.booted) ? 'Chờ máy ảo khởi động xong để mở CH Play' : 'Mở Google Play Store trên máy ảo'}">▶ Mở CH Play</button>` : ''}
+                    <button data-act="apk" data-mid="${m.index}" ${(!m.running || !m.booted || m.busy) ? 'disabled' : ''} class="glass-pill" title="${(!m.running || !m.booted) ? 'Chờ máy ảo khởi động xong để cài APK' : 'Cài đặt tệp .apk / .xapk / .apkm / .apks'}">↓ Cài APK</button>
                     ${(STATE.keymap_supported && !m.is_tv) ? `<button data-act="keymap" data-mid="${m.index}" ${(!m.running || m.busy) ? 'disabled' : ''} class="glass-pill ${(km.editing || km.active) ? 'is-active' : ''}" style="color:#e9d5ff;border-color:rgba(192,132,252,0.45);" title="Mở lớp phủ kéo thả phím chơi game (phím tắt F11)">⌨ Cài phím</button>` : ''}
-                    <button data-act="clean_ram" data-mid="${m.index}" ${(!m.running || !m.booted || m.busy) ? 'disabled' : ''} class="glass-pill" style="color:#bae6fd;border-color:rgba(56,189,248,0.42);" title="Xả cache & dọn app nền giúp hết lag khi treo game (không tắt game đang mở)">🧹 Dọn RAM</button>
-                    <button data-act="eco" data-mid="${m.index}" ${(!m.running || !m.booted || m.busy) ? 'disabled' : ''} class="glass-pill ${m.eco_mode ? 'is-active' : ''}" style="color:#a7f3d0;border-color:rgba(52,211,153,0.42);" title="Tắt hiệu ứng chuyển cảnh, giảm sáng &amp; tự động dọn RAM mỗi 30 phút để treo game mượt cả ngày">🌙 ${m.eco_mode ? 'Đang Treo (Eco)' : 'Treo game (Eco)'}</button>
+                    <button data-act="clean_ram" data-mid="${m.index}" ${(!m.running || !m.booted || m.busy) ? 'disabled' : ''} class="glass-pill" style="color:#bae6fd;border-color:rgba(56,189,248,0.42);" title="Xả cache & dọn app nền giúp máy chạy mượt hơn">🧹 Dọn RAM</button>
+                    ${!m.is_tv ? `<button data-act="eco" data-mid="${m.index}" ${(!m.running || !m.booted || m.busy) ? 'disabled' : ''} class="glass-pill ${m.eco_mode ? 'is-active' : ''}" style="color:#a7f3d0;border-color:rgba(52,211,153,0.42);" title="Tắt hiệu ứng chuyển cảnh, giảm sáng &amp; tự động dọn RAM mỗi 30 phút để treo game mượt cả ngày">🌙 ${m.eco_mode ? 'Đang Treo (Eco)' : 'Treo game (Eco)'}</button>` : ''}
                     <button data-act="compact" data-mid="${m.index}" ${m.busy ? 'disabled' : ''} class="glass-pill" style="color:#a7f3d0;border-color:rgba(52,211,153,0.4);">🗜 Thu gọn dung lượng</button>
                     <button data-act="backup" data-mid="${m.index}" ${(m.running || m.busy) ? 'disabled' : ''} class="glass-pill" style="color:#fde68a;border-color:rgba(252,211,77,0.42);" title="${m.running ? 'Dừng máy ảo trước khi sao lưu' : 'Xuất toàn bộ máy ảo (app, tài khoản, IMEI) thành 1 tệp .vdbak để cài lại Win hoặc chuyển máy khác'}">📦 Sao lưu</button>
                     <button data-act="coldboot" data-mid="${m.index}" ${m.busy ? 'disabled' : ''} class="glass-pill">↻ Khởi động lại</button>
@@ -1174,30 +1250,27 @@ HTML_TEMPLATE = r'''<!doctype html>
                 </div>
 
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-                  <span class="drawer-status-line">${esc(m.status_title)} — ${esc(m.status_detail)}</span>
-                  ${cMsg ? `<span style="font-size:11.5px;color:#6ee7b7;font-weight:600;">${esc(cMsg)}</span>` : ''}
+                  <span class="drawer-status-line ${isAlertText(m.status_title + ' ' + m.status_detail) ? 'is-error' : ''}">${esc(m.status_title)} — ${esc(m.status_detail)}</span>
+                  ${cMsg ? `<span style="font-size:11.5px;color:${isAlertText(cMsg) ? '#f87171' : '#6ee7b7'};font-weight:600;">${esc(cMsg)}</span>` : ''}
                 </div>
 
                 <div class="settings-grid">
                   <div class="settings-col">
-                    <div class="col-heading">Hiệu năng &amp; Đồ họa</div>
+                    <div class="col-heading">${m.is_tv ? 'Cấu hình hiển thị &amp; Đồ họa TV' : (m.category === 'tablet' ? 'Cấu hình Tablet &amp; Đồ họa' : 'Hiệu năng &amp; Đồ họa')}</div>
 
                     <div class="field-block">
-                      <label class="field-label">Chế độ hiệu năng</label>
+                      <label class="field-label">${m.is_tv ? 'Chế độ hiển thị TV' : (m.category === 'tablet' ? 'Chế độ Tablet' : 'Chế độ hiệu năng')}</label>
                       <select data-field="profile" data-mid="${m.index}" ${locked ? 'disabled' : ''} class="glass-input">
-                        <option value="Siêu nhẹ" ${m.profile === 'Siêu nhẹ' ? 'selected' : ''}>Siêu nhẹ · 2 nhân · 2 GB RAM</option>
-                        <option value="Mượt" ${m.profile === 'Mượt' ? 'selected' : ''}>Mượt · 4 nhân · 3 GB RAM · 45 Hz</option>
-                        <option value="Chơi game" ${m.profile === 'Chơi game' ? 'selected' : ''}>Chơi game · 6 nhân · 4 GB RAM · 60 Hz</option>
-                        <option value="Tối đa" ${m.profile === 'Tối đa' ? 'selected' : ''}>Tối đa · Toàn bộ CPU / RAM / 120 Hz</option>
+                        ${profileOptionsHtml(m.category, m.profile)}
                       </select>
-                      <p class="field-hint">${esc(PROFILE_HINTS[m.profile] || '')}</p>
+                      <p class="field-hint">${esc(profileHintText(m.category, m.profile))}</p>
                     </div>
 
                     <div class="field-block">
                       <label class="field-label">Đồ họa</label>
                       <select data-field="graphics" data-mid="${m.index}" ${locked ? 'disabled' : ''} class="glass-input">
                         <option value="GPU của máy" ${m.graphics === 'GPU của máy' ? 'selected' : ''}>GPU của máy (OpenGL ổn định)</option>
-                        <option value="DirectX (ANGLE)" ${m.graphics === 'DirectX (ANGLE)' ? 'selected' : ''}>DirectX (ANGLE — Windows, ít lag treo lâu)</option>
+                        <option value="DirectX (ANGLE)" ${m.graphics === 'DirectX (ANGLE)' ? 'selected' : ''}>DirectX (ANGLE — SwANGLE ổn định, ít lag)</option>
                         <option value="Tự động" ${m.graphics === 'Tự động' ? 'selected' : ''}>Tự động</option>
                         <option value="GPU của máy (Vulkan)" ${m.graphics === 'GPU của máy (Vulkan)' ? 'selected' : ''}>GPU của máy (Vulkan)</option>
                         <option value="Tương thích (OpenGL)" ${m.graphics === 'Tương thích (OpenGL)' ? 'selected' : ''}>Tương thích (OpenGL)</option>
@@ -1209,17 +1282,19 @@ HTML_TEMPLATE = r'''<!doctype html>
                     <div class="field-block">
                       <label class="field-label">Bộ nhớ trong (Ổ cứng máy ảo)</label>
                       <select data-field="storage_gb" data-mid="${m.index}" ${locked ? 'disabled' : ''} class="glass-input">
-                        <option value="8" ${m.storage_gb == 8 ? 'selected' : ''}>8 GB — Nhẹ, dùng cho app cơ bản</option>
-                        <option value="16" ${m.storage_gb == 16 ? 'selected' : ''}>16 GB (Khuyên dùng) — Thoải mái app &amp; game</option>
-                        <option value="32" ${m.storage_gb == 32 ? 'selected' : ''}>32 GB — Cài nhiều game dung lượng lớn</option>
-                        <option value="64" ${m.storage_gb == 64 ? 'selected' : ''}>64 GB — Tối đa cho kho app nặng</option>
+                        <option value="8" ${m.storage_gb == 8 ? 'selected' : ''}>8 GB — ${m.is_tv ? 'Khuyên dùng cho TV xem phim/YouTube' : 'Nhẹ, dùng cho app cơ bản'}</option>
+                        <option value="16" ${m.storage_gb == 16 ? 'selected' : ''}>16 GB (Khuyên dùng) — ${m.is_tv ? 'Thoải mái app TV &amp; giải trí' : 'Thoải mái app &amp; game'}</option>
+                        <option value="32" ${m.storage_gb == 32 ? 'selected' : ''}>32 GB — Cài nhiều app/game dung lượng lớn</option>
+                        <option value="64" ${m.storage_gb == 64 ? 'selected' : ''}>64 GB — Tối đa cho kho app rất nặng</option>
                       </select>
-                      <p class="field-hint">Mức trần tối đa — dùng tới đâu mới chiếm ổ cứng thật tới đó. Gỡ app xong bấm <strong>Thu gọn dung lượng</strong> để trả trống về ổ cứng mà vẫn giữ nguyên app &amp; tài khoản.</p>
+                      ${(!m.has_userdata && m.drive_free_gb > 0 && m.drive_free_gb < (m.storage_gb * 1.22))
+                        ? `<p class="field-hint is-error">⚠ Ổ ${esc(m.drive_label)} hiện chỉ còn ${m.drive_free_gb.toFixed(1)} GB trống — không đủ cho mức bộ nhớ trong ${m.storage_gb} GB bạn đang chọn (giới hạn ổ cứng máy tính, không phải lỗi VietDroid). Hãy giảm xuống 16 GB hoặc 32 GB là chạy ngay (thực tế 8–16 GB đã dư dùng).</p>`
+                        : `<p class="field-hint">${m.drive_free_gb > 0 ? `Ổ ${esc(m.drive_label)} còn trống <strong>${m.drive_free_gb.toFixed(1)} GB</strong> · ` : ''}Mức trần tối đa — dùng tới đâu mới chiếm ổ cứng thật tới đó. Gỡ app xong bấm <strong>Thu gọn dung lượng</strong> để trả trống về ổ cứng.</p>`}
                     </div>
                   </div>
 
                   <div class="settings-col right-col">
-                    <div class="col-heading">Tiện ích &amp; Proxy riêng</div>
+                    <div class="col-heading">${m.is_tv ? 'Tiện ích TV &amp; Proxy riêng' : 'Tiện ích &amp; Proxy riêng'}</div>
 
                     <div class="toggle-row">
                       <div>
@@ -1229,12 +1304,20 @@ HTML_TEMPLATE = r'''<!doctype html>
                       <button data-toggle="audio" data-mid="${m.index}" ${locked ? 'disabled' : ''} type="button" class="toggle-track ${m.audio ? 'is-on' : ''}"><span class="toggle-thumb"></span></button>
                     </div>
 
+                    ${m.is_tv ? `
+                    <div class="toggle-row" style="border-radius:12px;padding:8px 10px;background:rgba(56,189,248,0.08);border:1px solid rgba(125,211,252,0.22);">
+                      <div>
+                        <div class="toggle-title" style="color:#bae6fd;">🎮 Điều khiển Android TV / Google TV</div>
+                        <div class="toggle-sub">Dùng phím mũi tên <strong>↑ ↓ ← →</strong> để di chuyển, <strong>Enter</strong> chọn (OK), <strong>Esc</strong> quay lại. TV dùng ảnh Google chính chủ (không dùng Root / Cài phím cảm ứng).</div>
+                      </div>
+                    </div>
+                    ` : `
                     <div class="toggle-row">
                       <div>
                         <div class="toggle-title">Bật Root (adb root / su)</div>
                         <div class="toggle-sub">Dùng ảnh Android 14 Google APIs chính chủ · Hỗ trợ app cần quyền Root</div>
                       </div>
-                      <button data-toggle="root_mode" data-mid="${m.index}" ${(locked || m.is_tv) ? 'disabled' : ''} type="button" class="toggle-track ${m.root_mode ? 'is-on' : ''}"><span class="toggle-thumb"></span></button>
+                      <button data-toggle="root_mode" data-mid="${m.index}" ${locked ? 'disabled' : ''} type="button" class="toggle-track ${m.root_mode ? 'is-on' : ''}"><span class="toggle-thumb"></span></button>
                     </div>
 
                     <div class="toggle-row">
@@ -1244,11 +1327,12 @@ HTML_TEMPLATE = r'''<!doctype html>
                       </div>
                       <button data-toggle="auto_clean_ram" data-mid="${m.index}" ${(m.busy || m.eco_mode) ? 'disabled' : ''} type="button" class="toggle-track ${(m.auto_clean_ram || m.eco_mode) ? 'is-on' : ''}"><span class="toggle-thumb"></span></button>
                     </div>
+                    `}
 
                     <div class="field-block" style="padding-top:8px;border-top:1px solid rgba(255,255,255,0.10);">
                       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
                         <label class="field-label">Proxy riêng cho máy này</label>
-                        <span style="font-size:11px;color:#6ee7b7;font-weight:600;">${esc(pMsg)}</span>
+                        <span style="font-size:11px;color:${isAlertText(pMsg) ? '#f87171' : '#6ee7b7'};font-weight:600;">${esc(pMsg)}</span>
                       </div>
                       <div class="proxy-row">
                         <select data-field="proxy_mode" data-mid="${m.index}" ${locked ? 'disabled' : ''} class="glass-input">
@@ -1406,6 +1490,44 @@ HTML_TEMPLATE = r'''<!doctype html>
       });
     }
 
+    function syncCreateConfigForCategory() {
+      const kind = catGroup(createCat);
+      const isTv = kind === 'tv';
+      const profSel = document.getElementById('newProfile');
+      const curProf = profSel.value || 'Mượt';
+      profSel.innerHTML = profileOptionsHtml(createCat, curProf);
+      document.getElementById('newProfileLabel').textContent = isTv ? 'Hiển thị & Hiệu năng TV' : (kind === 'tablet' ? 'Cấu hình Tablet' : 'Hiệu năng');
+      const rootWrap = document.getElementById('newRootWrap');
+      const tvNote = document.getElementById('newTvRemoteNote');
+      if (rootWrap && tvNote) {
+        rootWrap.style.display = isTv ? 'none' : '';
+        tvNote.style.display = isTv ? 'flex' : 'none';
+      }
+      if (isTv && newRootOn) {
+        newRootOn = false;
+        document.getElementById('newToggleRoot').classList.remove('is-on');
+      }
+      const stoSel = document.getElementById('newStorageGb');
+      if (isTv && stoSel && Number(stoSel.value) > 32) {
+        stoSel.value = '16';
+      }
+      const hintEl = document.getElementById('createConfigHint');
+      if (hintEl) {
+        const freeGb = createDriveFreeGb || (STATE && STATE.create_drive_free_gb) || 0;
+        const drv = createDriveLabel || (STATE && STATE.create_drive_label) || '';
+        const stoGb = Number((stoSel && stoSel.value) || 16);
+        const needGb = stoGb * 1.22;
+        if (freeGb > 0 && freeGb < needGb) {
+          hintEl.classList.add('is-error');
+          hintEl.textContent = `⚠ Ổ ${drv} hiện chỉ còn ${freeGb.toFixed(1)} GB trống — không đủ cho mức bộ nhớ trong ${stoGb} GB bạn đang chọn (giới hạn ổ cứng máy tính, không phải lỗi VietDroid). Hãy chọn 16 GB hoặc 32 GB (thực tế 8–16 GB đã dư dùng).`;
+        } else {
+          hintEl.classList.remove('is-error');
+          const freeTxt = freeGb > 0 ? `Ổ ${drv} còn trống ${freeGb.toFixed(1)} GB · ` : '';
+          hintEl.textContent = freeTxt + profileHintText(createCat, profSel.value);
+        }
+      }
+    }
+
     function renderCreateCategories() {
       const cats = (CATALOG && CATALOG.categories) || (STATE && STATE.categories);
       if (!cats) return;
@@ -1419,8 +1541,10 @@ HTML_TEMPLATE = r'''<!doctype html>
           createModelId = '';
           renderCreateCategories();
           renderCreateModels();
+          syncCreateConfigForCategory();
         });
       });
+      syncCreateConfigForCategory();
       const models = (CATALOG && CATALOG.models) || [];
       const total = models.length || 122;
       document.getElementById('createCountBadge').textContent = `${total} dòng máy · Fake đầy đủ`;
@@ -1544,6 +1668,8 @@ HTML_TEMPLATE = r'''<!doctype html>
       renderList(true);
     });
     document.getElementById('modelSearch').addEventListener('input', () => renderCreateModels());
+    document.getElementById('newProfile').addEventListener('change', () => syncCreateConfigForCategory());
+    document.getElementById('newStorageGb').addEventListener('change', () => syncCreateConfigForCategory());
 
     document.getElementById('newToggleAudio').addEventListener('click', () => {
       newAudioOn = !newAudioOn;
@@ -1555,9 +1681,16 @@ HTML_TEMPLATE = r'''<!doctype html>
     });
     document.getElementById('btnPickCreateLoc').addEventListener('click', async () => {
       const picked = await window.pywebview.api.pick_create_location();
-      if (picked) {
+      if (picked && typeof picked === 'object' && picked.path) {
+        createLocation = picked.path;
+        createDriveLabel = picked.drive_label || '';
+        createDriveFreeGb = picked.drive_free_gb || 0;
+        document.getElementById('createLocText').textContent = createLocation;
+        syncCreateConfigForCategory();
+      } else if (typeof picked === 'string' && picked) {
         createLocation = picked;
         document.getElementById('createLocText').textContent = picked;
+        syncCreateConfigForCategory();
       }
     });
     document.getElementById('btnConfirmCreate').addEventListener('click', async () => {
@@ -1847,6 +1980,8 @@ class LiquidGlassBridge:
                 ram_mb = self._ram_cache.get(m.index, 0) if m.running else 0
                 ram_label = f'RAM {ram_mb / 1024:.1f} GB' if ram_mb > 0 else ''
                 km_summary = self.keymapper.get_summary(m) if (m.running and not m.is_tv) else None
+                drv_label, drv_free_gb = _drive_free_info(m.avd_home)
+                has_userdata = (m.device_dir / 'userdata-qemu.img').is_file()
                 machine_rows.append({
                     'index': m.index,
                     'name': m.name,
@@ -1858,6 +1993,9 @@ class LiquidGlassBridge:
                     'profile': m.profile,
                     'graphics': m.graphics,
                     'storage_gb': m.storage_gb,
+                    'drive_label': drv_label,
+                    'drive_free_gb': round(drv_free_gb, 1),
+                    'has_userdata': has_userdata,
                     'audio': m.audio,
                     'root_mode': m.root_mode,
                     'auto_clean_ram': m.auto_clean_ram,
@@ -1876,13 +2014,17 @@ class LiquidGlassBridge:
                     'compact_msg': self._compact_msg.get(m.index, ''),
                     'action_msg': self._action_msg.get(m.index, ''),
                 })
+            c_dir = self.core.default_new_avds_dir()
+            c_drv, c_free_gb = _drive_free_info(c_dir)
             return {
                 'version': self.core.APP_VERSION,
                 'keymap_supported': self.core.IS_WINDOWS,
                 'sdk_path': str(self.sdk),
                 'sdk_installed': self._is_sdk_installed(),
                 'recommended_profile': self.core.recommended_profile(),
-                'default_create_dir': str(self.core.default_new_avds_dir()),
+                'default_create_dir': str(c_dir),
+                'create_drive_label': c_drv,
+                'create_drive_free_gb': round(c_free_gb, 1),
                 'next_index': self.next_index,
                 'total_disk_label': f'{total_bytes / (1024 ** 3):.1f} GB' if any_disk_ready else 'Đang tính…',
                 'machines': machine_rows,
@@ -2127,6 +2269,18 @@ class LiquidGlassBridge:
                 storage_gb = self.core.DEFAULT_STORAGE_GB
             if storage_gb not in self.core.STORAGE_OPTIONS:
                 storage_gb = self.core.DEFAULT_STORAGE_GB
+            drv_label, drv_free_gb = _drive_free_info(avd_home)
+            need_gb = storage_gb * 1.22
+            if drv_free_gb > 0 and drv_free_gb < need_gb:
+                max_safe = max((gb for gb in self.core.STORAGE_OPTIONS if gb * 1.22 <= drv_free_gb), default=8)
+                return {
+                    'ok': False,
+                    'error': (
+                        f'Ổ {drv_label} hiện chỉ còn {drv_free_gb:.1f} GB trống, không đủ cho mức bộ nhớ trong {storage_gb} GB bạn đang chọn '
+                        f'(giới hạn ổ cứng máy tính, không phải lỗi VietDroid). '
+                        f'Hãy chọn {max_safe} GB (thực tế 8–16 GB đã dư dùng) hoặc chọn ổ đĩa khác.'
+                    ),
+                }
             model = self.core.DEVICE_MODELS[model_id]
             is_tv = model.category in ('android_tv', 'google_tv')
             root_mode = bool(payload.get('root_mode')) and not is_tv
@@ -2305,6 +2459,22 @@ class LiquidGlassBridge:
                     base_name = self.core.machine_name(src.get('name')) or f'Máy {index}'
                     name = base_name if base_name not in existing_names else f'{base_name} (Khôi phục)'[:self.core.MAX_MACHINE_NAME]
                     avd_home = self.core.default_new_avds_dir()
+                    # Check free space before extracting multi-GB backup archive
+                    try:
+                        import zipfile as _zf
+                        with _zf.ZipFile(backup_path, 'r') as zchk:
+                            uncompressed = sum(mi.file_size for mi in zchk.infolist() if mi.filename.startswith('avd/'))
+                        drv_lbl, free_gb = _drive_free_info(avd_home)
+                        need_gb = (uncompressed * 1.10) / (1024 ** 3)
+                        if free_gb > 0 and need_gb > 0 and free_gb < need_gb:
+                            raise RuntimeError(
+                                f'Ổ {drv_lbl} hiện chỉ còn {free_gb:.1f} GB trống, không đủ để khôi phục tệp sao lưu này '
+                                f'(cần tối thiểu ~{need_gb:.1f} GB trống). Hãy giải phóng ổ đĩa rồi thử lại.'
+                            )
+                    except RuntimeError:
+                        raise
+                    except Exception:
+                        pass
                     src['index'] = index
                     src['name'] = name
                     if not src.get('build_key'):
@@ -2346,6 +2516,11 @@ class LiquidGlassBridge:
                         if machine in self.machines:
                             self.machines.remove(machine)
                             self._save_machines()
+                    with contextlib.suppress(Exception):
+                        if machine.device_dir.is_dir():
+                            shutil.rmtree(machine.device_dir, ignore_errors=True)
+                        ini_p = machine.avd_home / f'{machine.device}.ini'
+                        ini_p.unlink(missing_ok=True)
                 self._set_notice('Khôi phục thất bại', str(error))
             finally:
                 with self.lock:
@@ -2358,9 +2533,17 @@ class LiquidGlassBridge:
 
     def open_store(self, index):
         m = self._find_machine(int(index))
-        if not m or not m.running:
+        if not m or not m.running or not m.booted:
             return {'ok': False}
-        self.work.submit(m.open_store)
+
+        def worker():
+            try:
+                m.open_store()
+            except Exception as error:
+                m.status = ('Chưa mở được CH Play', str(error))
+                self._set_notice('Mở CH Play thất bại', str(error))
+
+        self.work.submit(worker)
         return {'ok': True}
 
     def install_apk(self, index):
@@ -2449,7 +2632,11 @@ class LiquidGlassBridge:
             dlg_folder,
             directory=str(self.core.default_new_avds_dir()),
         )
-        return str(folders[0]) if folders else ''
+        if not folders:
+            return ''
+        chosen = str(folders[0])
+        drv_lbl, free_gb = _drive_free_info(chosen)
+        return {'path': chosen, 'drive_label': drv_lbl, 'drive_free_gb': round(free_gb, 1)}
 
     def open_log(self, index):
         m = self._find_machine(int(index)) if index else (self.machines[0] if self.machines else None)
@@ -2646,8 +2833,11 @@ class LiquidGlassBridge:
                 self._ram_cache.pop(machine.index, None)
                 self._action_msg.pop(machine.index, None)
             if failed:
+                log_hint = machine.failure_hint()
                 path_issue = _unsafe_emu_path_reason(machine.avd_home) or _unsafe_emu_path_reason(self.sdk)
-                if path_issue:
+                if log_hint:
+                    fail_detail = log_hint
+                elif path_issue:
                     fail_detail = f'{path_issue} (xem Nhật ký).'
                 else:
                     fail_detail = 'Thử đổi Đồ họa sang DirectX (ANGLE) / CPU hoặc xem Nhật ký.'
@@ -2830,6 +3020,20 @@ _JS_API_METHODS = (
     'toggle_keymap',
     'update_machine',
 )
+
+
+def _drive_free_info(path):
+    """Return (drive_label, free_gb) for a Windows/POSIX directory safely without raising."""
+    try:
+        p = Path(path)
+        probe = p
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        free_gb = shutil.disk_usage(probe).free / (1024 ** 3)
+        label = p.drive or str(probe)
+        return label, free_gb
+    except OSError:
+        return '', 0.0
 
 
 def _unsafe_emu_path_reason(path):

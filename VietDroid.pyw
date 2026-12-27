@@ -38,7 +38,7 @@ else:
 
 
 APP_DIR = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
-APP_VERSION = '1.23.12.12.16.14'
+APP_VERSION = '1.23.12.12.16.15'
 APP_COPYRIGHT = '© 2026 Vietdroid.com'
 CPU_ARCH = 'arm64' if ANDROID_ABI == 'arm64-v8a' else 'x86_64'
 if IS_WINDOWS:
@@ -243,7 +243,7 @@ PROFILES = {
 GRAPHICS = {
     'Tự động': 'auto',
     'GPU của máy': 'host',
-    'DirectX (ANGLE)': 'angle_indirect',
+    'DirectX (ANGLE)': 'swangle',
     'GPU của máy (Vulkan)': 'vulkan',
     'Tương thích (OpenGL)': 'opengl',
     'Kết xuất bằng CPU': 'software',
@@ -1061,8 +1061,35 @@ class Android:
                         self.active_fingerprint = None
                     else:
                         raise
+            prev_storage_gb = 0
+            cfg_file = self.device_dir / 'config.ini'
+            if cfg_file.is_file():
+                with contextlib.suppress(OSError, ValueError):
+                    for ln in cfg_file.read_text(encoding='utf-8', errors='replace').splitlines():
+                        if ln.startswith('disk.dataPartition.size='):
+                            raw_sz = ln.split('=', 1)[1].strip().upper()
+                            if raw_sz.endswith('G') and raw_sz[:-1].isdigit():
+                                prev_storage_gb = int(raw_sz[:-1])
+                            break
             hardware_changed = self.configure(profile, graphics)
             self._clear_saved_window_pos()
+            userdata_img = self.device_dir / 'userdata-qemu.img'
+            needs_partition_alloc = (not userdata_img.is_file()) or (self.storage_gb > prev_storage_gb > 0)
+            if needs_partition_alloc:
+                try:
+                    free_bytes = shutil.disk_usage(self.avd_home).free
+                except OSError:
+                    free_bytes = None
+                need_bytes = int(self.storage_gb * (1024 ** 3) * 1.22)
+                if free_bytes is not None and free_bytes < need_bytes:
+                    free_gb = free_bytes / (1024 ** 3)
+                    drive = self.avd_home.drive or str(self.avd_home)
+                    max_safe = max((gb for gb in STORAGE_OPTIONS if gb * 1.22 <= free_gb), default=8)
+                    raise RuntimeError(
+                        f'Ổ {drive} hiện chỉ còn {free_gb:.1f} GB trống, không đủ cho mức bộ nhớ trong {self.storage_gb} GB bạn đang chọn '
+                        f'(giới hạn ổ cứng máy tính, không phải lỗi VietDroid). '
+                        f'Hãy giảm Bộ nhớ trong xuống {max_safe} GB (thực tế 8–16 GB đã dư dùng) rồi bấm ▶ lại.'
+                    )
             sim_path = None
             radio_disk = None
             if self.radio and not self.is_tv:
@@ -1090,8 +1117,8 @@ class Android:
             if graphics in GRAPHICS:
                 mapped = GRAPHICS[graphics]
                 graphics = self.automatic_graphics if mapped == 'auto' else mapped
-            if graphics == 'angle_indirect' and not IS_WINDOWS:
-                graphics = 'host'
+            if graphics == 'angle_indirect':
+                graphics = 'swangle'
             gpu_arg = 'host' if graphics in ('opengl', 'vulkan') else graphics
             arguments = [
                 self.emulator, '@' + self.device, *port_args, '-accel', 'on', '-gpu', gpu_arg,
@@ -1115,7 +1142,7 @@ class Android:
             # Disable Vulkan unless explicitly chosen: prevents RTX/NVIDIA VkEmulation freezes & blank WebViews.
             if graphics != 'vulkan':
                 arguments.extend(('-feature', '-Vulkan'))
-            if not profile.quick_boot or graphics == 'software':
+            if not profile.quick_boot or graphics in ('software', 'swangle'):
                 arguments.append('-no-snapshot')
             elif cold_boot or hardware_changed or proxy_url:
                 arguments.append('-no-snapshot-load')
@@ -1224,7 +1251,9 @@ class Android:
         model = DEVICE_MODELS[self.model_id]
         display = self.display_settings(profile)
         mem_mb = self.allocated_memory(profile)
-        gpu_mode = 'host' if graphics in ('opengl', 'vulkan') or (graphics == 'angle_indirect' and not IS_WINDOWS) else graphics
+        if graphics == 'angle_indirect':
+            graphics = 'swangle'
+        gpu_mode = 'host' if graphics in ('opengl', 'vulkan') else graphics
         hardware = {
             'hw.cpu.ncore': self.allocated_cores(profile), 'hw.ramSize': mem_mb,
             'hw.gpu.mode': gpu_mode,
@@ -1373,6 +1402,31 @@ class Android:
             return False
         return re.search(rb'(?m)^Bail out! ERROR:[^\r\n]*[\\/]glib[\\/]gmain\.c:\d+:'
                          rb'g_main_context_check_unlocked: assertion failed:', tail) is not None
+
+    def failure_hint(self):
+        """Parse emulator log for actionable Vietnamese error reasons (disk full, virtualization, etc.)."""
+        try:
+            with self.log.open('rb') as log:
+                length = log.seek(0, os.SEEK_END)
+                log.seek(max(0, length - 12288))
+                text = log.read(12288).decode('utf-8', errors='replace')
+        except OSError:
+            return ''
+        m = re.search(
+            r'Not enough space to create userdata partition\.\s*Available:\s*([0-9.]+)\s*MB[^,]*,\s*need\s*([0-9.]+)\s*MB',
+            text,
+        )
+        if m:
+            avail_gb = float(m.group(1)) / 1024.0
+            drive = self.avd_home.drive or str(self.avd_home)
+            max_safe = max((gb for gb in STORAGE_OPTIONS if gb * 1.22 <= avail_gb), default=8)
+            return (
+                f'Ổ {drive} chỉ còn {avail_gb:.1f} GB trống, không đủ cho mức bộ nhớ trong {self.storage_gb} GB bạn đang chọn '
+                f'(giới hạn ổ cứng máy tính, không phải lỗi VietDroid). Hãy giảm xuống {max_safe} GB là chạy ngay.'
+            )
+        if re.search(r'(?i)(WHPX|HAXM|VT-x|AMD-V|hypervisor|virtualization).{0,80}(not|fail|error|unavailable|disabled)', text):
+            return 'Máy tính chưa bật ảo hóa CPU (VT-x / AMD-V) hoặc Windows Hypervisor Platform.'
+        return ''
 
     def close_aborted_qemu(self):
         if self.running:
