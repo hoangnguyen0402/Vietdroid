@@ -38,7 +38,7 @@ else:
 
 
 APP_DIR = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
-APP_VERSION = '1.23.12.12.16.15'
+APP_VERSION = '1.23.12.12.16.16'
 APP_COPYRIGHT = '© 2026 Vietdroid.com'
 CPU_ARCH = 'arm64' if ANDROID_ABI == 'arm64-v8a' else 'x86_64'
 if IS_WINDOWS:
@@ -604,6 +604,7 @@ class Android:
         self.emulator_window = None
         self.emulator_thread = 0
         self.busy = False
+        self.gpu_fallback_tried = False
         self.probe = None
         self.status = ('Đã dừng', 'Bấm Khởi động, sau đó mở CH Play.')
 
@@ -1139,8 +1140,9 @@ class Android:
                 arguments.extend(('-ramdisk', boot_image))
             if sim_path is not None:
                 arguments.extend(('-icc-profile', sim_path))
-            # Disable Vulkan unless explicitly chosen: prevents RTX/NVIDIA VkEmulation freezes & blank WebViews.
-            if graphics != 'vulkan':
+            # Disable Vulkan on Windows/Linux unless explicitly chosen: prevents RTX/NVIDIA VkEmulation freezes & blank WebViews.
+            # On macOS (Emulator 37.3+), keep Vulkan-on-Metal (MoltenVK/KosmicKrisp) enabled so Intel Macs don't render a black screen.
+            if not IS_MACOS and graphics != 'vulkan':
                 arguments.extend(('-feature', '-Vulkan'))
             if not profile.quick_boot or graphics in ('software', 'swangle'):
                 arguments.append('-no-snapshot')
@@ -1403,15 +1405,39 @@ class Android:
         return re.search(rb'(?m)^Bail out! ERROR:[^\r\n]*[\\/]glib[\\/]gmain\.c:\d+:'
                          rb'g_main_context_check_unlocked: assertion failed:', tail) is not None
 
-    def failure_hint(self):
-        """Parse emulator log for actionable Vietnamese error reasons (disk full, virtualization, etc.)."""
+    def _read_log_tail(self, max_bytes=16384):
         try:
             with self.log.open('rb') as log:
                 length = log.seek(0, os.SEEK_END)
-                log.seek(max(0, length - 12288))
-                text = log.read(12288).decode('utf-8', errors='replace')
+                log.seek(max(0, length - max_bytes))
+                return log.read(max_bytes).decode('utf-8', errors='replace')
         except OSError:
             return ''
+
+    def is_gpu_crash_recoverable(self, exit_code=None):
+        """Return True when hardware GPU mode crashed early before boot and can safely auto-fallback to SwANGLE/CPU."""
+        if self.gpu_fallback_tried or self.booted or self.started <= 0:
+            return False
+        if (time.monotonic() - self.started) > 25.0:
+            return False
+        if self.graphics not in ('Tự động', 'GPU của máy', 'GPU của máy (Vulkan)', 'Tương thích (OpenGL)'):
+            return False
+        if exit_code in (-1073741515, 3221225781):
+            return False
+        text = self._read_log_tail()
+        if re.search(r'Not enough space to create userdata partition', text):
+            return False
+        if re.search(r'(?i)(WHPX|HAXM|AEHD|VT-x|AMD-V|hypervisor|virtualization).{0,80}(not|fail|error|unavailable|disabled)', text):
+            return False
+        if re.search(r'(?i)(Cannot allocate memory|Failed to allocate|not enough memory|insufficient memory)', text):
+            return False
+        if re.search(r'(?i)(VCRUNTIME140|MSVCP140|0xc0000135)', text):
+            return False
+        return True
+
+    def failure_hint(self, exit_code=None):
+        """Parse emulator log for actionable Vietnamese error reasons (disk full, virtualization, DLL, RAM, GPU, raw ERROR)."""
+        text = self._read_log_tail()
         m = re.search(
             r'Not enough space to create userdata partition\.\s*Available:\s*([0-9.]+)\s*MB[^,]*,\s*need\s*([0-9.]+)\s*MB',
             text,
@@ -1424,8 +1450,30 @@ class Android:
                 f'Ổ {drive} chỉ còn {avail_gb:.1f} GB trống, không đủ cho mức bộ nhớ trong {self.storage_gb} GB bạn đang chọn '
                 f'(giới hạn ổ cứng máy tính, không phải lỗi VietDroid). Hãy giảm xuống {max_safe} GB là chạy ngay.'
             )
-        if re.search(r'(?i)(WHPX|HAXM|VT-x|AMD-V|hypervisor|virtualization).{0,80}(not|fail|error|unavailable|disabled)', text):
+        if re.search(r'(?i)(WHPX|HAXM|AEHD|VT-x|AMD-V|hypervisor|virtualization).{0,80}(not|fail|error|unavailable|disabled)', text):
             return 'Máy tính chưa bật ảo hóa CPU (VT-x / AMD-V) hoặc Windows Hypervisor Platform.'
+        if exit_code in (-1073741515, 3221225781) or re.search(r'(?i)(VCRUNTIME140|MSVCP140|0xc0000135)', text):
+            return 'Máy Windows đang thiếu thư viện Microsoft Visual C++ Redistributable (x64). Hãy cài bản VC++ mới nhất từ Microsoft rồi mở lại.'
+        if re.search(r'(?i)(Cannot allocate memory|Failed to allocate|not enough memory|insufficient memory)', text):
+            return 'Máy tính không đủ RAM trống cho cấu hình hiện tại. Hãy đổi Chế độ hiệu năng sang Siêu nhẹ (2 GB RAM) rồi chạy lại.'
+        if re.search(r'(?i)(hasSufficientHwGpu.{0,80}fail|libgfxstream|Could not create OpenGL|Failed to initialize opengles|Vulkan.{0,40}fail)', text):
+            return 'Driver card đồ họa máy tính không tương thích. Hãy đổi mục Đồ họa sang DirectX (ANGLE) hoặc Kết xuất bằng CPU.'
+        # Extract last actionable ERROR / FATAL / PANIC line from log so users and support immediately see the real cause.
+        raw_err = ''
+        for line in reversed(text.splitlines()):
+            s = line.strip()
+            if not s:
+                continue
+            if re.match(r'^(ERROR|FATAL|PANIC)\b', s) or 'FATAL:' in s or 'PANIC:' in s:
+                cleaned = re.sub(r'^(ERROR|FATAL)\s*\|\s*', '', s).strip()
+                if cleaned and 'adb: device offline' not in cleaned.lower():
+                    raw_err = cleaned[:170]
+                    break
+        if raw_err:
+            return f'Chi tiết lỗi: {raw_err} (thử đổi Đồ họa sang DirectX (ANGLE) / CPU hoặc xem Nhật ký).'
+        if exit_code is not None and exit_code not in (0, 1):
+            hex_code = f'0x{exit_code & 0xFFFFFFFF:08X}'
+            return f'Tiến trình máy ảo dừng đột ngột (mã {hex_code}). Thử đổi Đồ họa sang DirectX (ANGLE) / CPU hoặc xem Nhật ký.'
         return ''
 
     def close_aborted_qemu(self):

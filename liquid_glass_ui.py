@@ -1101,6 +1101,9 @@ HTML_TEMPLATE = r'''<!doctype html>
         createDriveFreeGb = STATE.create_drive_free_gb || 0;
         document.getElementById('createLocText').textContent = createLocation;
         document.getElementById('newProfile').value = STATE.recommended_profile || 'Mượt';
+        if (STATE.default_graphics) {
+          document.getElementById('newGraphics').value = STATE.default_graphics;
+        }
         renderCreateCategories();
         renderCreateModels();
       }
@@ -2022,6 +2025,7 @@ class LiquidGlassBridge:
                 'sdk_path': str(self.sdk),
                 'sdk_installed': self._is_sdk_installed(),
                 'recommended_profile': self.core.recommended_profile(),
+                'default_graphics': 'Tự động' if self.core.IS_MACOS else 'GPU của máy',
                 'default_create_dir': str(c_dir),
                 'create_drive_label': c_drv,
                 'create_drive_free_gb': round(c_free_gb, 1),
@@ -2142,6 +2146,7 @@ class LiquidGlassBridge:
                     m.profile = changes['profile']
                 if 'graphics' in changes and changes['graphics'] in self.core.GRAPHICS:
                     m.graphics = changes['graphics']
+                    m.gpu_fallback_tried = False
                 if 'storage_gb' in changes:
                     try:
                         val = int(changes['storage_gb'])
@@ -2262,7 +2267,8 @@ class LiquidGlassBridge:
             if path_issue:
                 return {'ok': False, 'error': path_issue}
             profile = payload.get('profile') if payload.get('profile') in self.core.PROFILES else self.core.recommended_profile()
-            graphics = payload.get('graphics') if payload.get('graphics') in self.core.GRAPHICS else 'GPU của máy'
+            default_gfx = 'Tự động' if self.core.IS_MACOS else 'GPU của máy'
+            graphics = payload.get('graphics') if payload.get('graphics') in self.core.GRAPHICS else default_gfx
             try:
                 storage_gb = int(payload.get('storage_gb', self.core.DEFAULT_STORAGE_GB))
             except (TypeError, ValueError):
@@ -2826,14 +2832,28 @@ class LiquidGlassBridge:
         if machine.busy or machine.process is None:
             return
         if not machine.running:
-            failed = machine.process.returncode != 0 or machine.qemu_abort_logged()
+            exit_code = machine.process.returncode
+            failed = exit_code != 0 or machine.qemu_abort_logged()
+            can_gpu_fallback = failed and machine.is_gpu_crash_recoverable(exit_code)
             self.keymapper.stop_machine(machine.index)
             machine.reap()
             with self.lock:
                 self._ram_cache.pop(machine.index, None)
                 self._action_msg.pop(machine.index, None)
+            if can_gpu_fallback:
+                fallback_gfx = 'Kết xuất bằng CPU' if self.core.IS_MACOS else 'DirectX (ANGLE)'
+                with self.lock:
+                    machine.gpu_fallback_tried = True
+                    machine.graphics = fallback_gfx
+                    self._save_machines()
+                machine.status = (
+                    'Đang tự chuyển sang đồ họa ổn định…',
+                    f'Driver GPU máy tính không tương thích — VietDroid đã tự chuyển sang {fallback_gfx} và đang khởi động lại.',
+                )
+                self.start_machine(machine.index, True)
+                return
             if failed:
-                log_hint = machine.failure_hint()
+                log_hint = machine.failure_hint(exit_code)
                 path_issue = _unsafe_emu_path_reason(machine.avd_home) or _unsafe_emu_path_reason(self.sdk)
                 if log_hint:
                     fail_detail = log_hint
@@ -2870,6 +2890,7 @@ class LiquidGlassBridge:
             machine.probe = None
             if readiness == 'ready':
                 machine.booted = True
+                machine.gpu_fallback_tried = False
                 if self.core.IS_WINDOWS:
                     emu_win = machine.window_handle()
                     if emu_win:
