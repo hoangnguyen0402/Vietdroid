@@ -845,10 +845,11 @@ HTML_TEMPLATE = r'''<!doctype html>
                   <div class="field-block">
                     <label id="newProfileLabel" class="field-label">Hiệu năng</label>
                     <select id="newProfile" class="glass-input">
+                      <option value="Treo nhiều máy">Treo nhiều máy · 20 FPS · 3GB</option>
                       <option value="Siêu nhẹ">Siêu nhẹ · 2C · 2GB</option>
                       <option value="Mượt" selected>Mượt · 4C · 3GB</option>
                       <option value="Chơi game">Chơi game · 6C · 4GB</option>
-                      <option value="Tối đa">Tối đa</option>
+                      <option value="Tối đa">Tối đa (tới 8C · 12GB)</option>
                     </select>
                   </div>
                   <div class="field-block">
@@ -867,11 +868,10 @@ HTML_TEMPLATE = r'''<!doctype html>
                   <label class="field-label">Đồ họa</label>
                   <select id="newGraphics" class="glass-input">
                     <option value="GPU của máy" selected>GPU của máy (OpenGL ổn định)</option>
-                    <option value="DirectX (ANGLE)">DirectX (ANGLE — SwANGLE ổn định, ít lag)</option>
+                    <option value="GPU của máy (Vulkan)">GPU của máy (Vulkan — Game 3D)</option>
                     <option value="Tự động">Tự động</option>
-                    <option value="GPU của máy (Vulkan)">GPU của máy (Vulkan)</option>
-                    <option value="Tương thích (OpenGL)">Tương thích (OpenGL)</option>
-                    <option value="Kết xuất bằng CPU">Kết xuất bằng CPU</option>
+                    <option value="Phần mềm ổn định (SwANGLE - CPU)">Phần mềm ổn định (SwANGLE - CPU)</option>
+                    <option value="Kết xuất bằng CPU">Kết xuất bằng CPU (SwiftShader)</option>
                   </select>
                 </div>
 
@@ -958,31 +958,35 @@ HTML_TEMPLATE = r'''<!doctype html>
 
   <script>
     const PROFILE_HINTS = {
-      'Siêu nhẹ': '2 nhân CPU · 2 GB RAM · 30 Hz — Tiết kiệm RAM tối đa, phù hợp máy yếu hoặc chạy nhiều máy.',
+      'Treo nhiều máy': '2 nhân CPU · 3 GB RAM · 20 FPS · Tắt âm — Giảm ~67% tải CPU để treo 2–6 acc AFK cả ngày mà không bị văng game.',
+      'Siêu nhẹ': '2 nhân CPU · 2 GB RAM · 30 Hz — Tiết kiệm RAM tối đa, phù hợp máy tính yếu (RAM ≤ 8 GB) mở app cơ bản.',
       'Mượt': '4 nhân CPU · 3 GB RAM · 45 Hz — Cân bằng mượt mà và ổn định cho đa số ứng dụng hằng ngày.',
-      'Chơi game': '6 nhân CPU · 4 GB RAM · 60 Hz — Hiệu năng cao, ưu tiên FPS ổn định cho game và app nặng.',
-      'Tối đa': 'Dùng tối đa CPU / RAM khả dụng · 120 Hz — Dành cho máy cấu hình mạnh cần tốc độ tối đa.'
+      'Chơi game': '6 nhân CPU · 4 GB RAM · 60 Hz — Ưu tiên CPU cao & card rời, giữ FPS ổn định khi vào combat.',
+      'Tối đa': 'Tối đa 8 nhân CPU · tới 12 GB RAM · 120 Hz — Đỉnh hiệu năng QEMU/WHPX cho PC mạnh chơi 1 máy.'
     };
     const TV_PROFILE_HINTS = {
       'Siêu nhẹ': 'TV HD 720p (1280×720) · 2 nhân · 2 GB RAM — Nhẹ máy, đủ xem YouTube, VTVgo, IPTV mượt.',
       'Mượt': 'TV Chuẩn HD 720p (1280×720 · 45 Hz) · 4 nhân · 3 GB RAM — Cân bằng mượt mà cho Android TV / Google TV.',
       'Chơi game': 'TV Full HD 1080p (1920×1080 · 60 Hz) · 6 nhân · 4 GB RAM — Sắc nét 1080p cho phim chất lượng cao.',
-      'Tối đa': 'TV 4K / Độ phân giải gốc của dòng TV · Tối đa CPU/RAM — Sắc nét cao nhất (cần máy tính khỏe).'
+      'Tối đa': 'TV 4K / Độ phân giải gốc của dòng TV · tới 8 nhân / 12 GB RAM — Sắc nét cao nhất (cần máy tính khỏe).'
     };
     const TABLET_PROFILE_HINTS = {
+      'Treo nhiều máy': 'Tablet Treo máy · 1024p · 20 FPS · 2 nhân · 3 GB RAM — Nhẹ CPU gấp 3 lần để treo nhiều Tablet AFK.',
       'Siêu nhẹ': 'Tablet ngang 1024p · 2 nhân · 2 GB RAM — Nhẹ máy, đọc báo/xem phim tiết kiệm RAM.',
       'Mượt': 'Tablet ngang 1280p · 4 nhân · 3 GB RAM · 45 Hz — Mượt mà, kích hoạt đủ giao diện chia 2 cột Tablet.',
       'Chơi game': 'Tablet Full HD 1920p · 6 nhân · 4 GB RAM · 60 Hz — Sắc nét, ưu tiên FPS cao cho game màn hình lớn.',
-      'Tối đa': 'Độ phân giải gốc của Tablet · Tối đa CPU / RAM · 120 Hz — Trải nghiệm đẹp và nhanh nhất.'
+      'Tối đa': 'Độ phân giải gốc của Tablet · tới 8 nhân / 12 GB RAM · 120 Hz — Trải nghiệm đẹp và nhanh nhất.'
     };
     const PROFILE_OPTIONS_BY_KIND = {
       phone: [
+        ['Treo nhiều máy', 'Treo nhiều máy · 20 FPS · 3 GB RAM (AFK)'],
         ['Siêu nhẹ', 'Siêu nhẹ · 2 nhân · 2 GB RAM'],
         ['Mượt', 'Mượt · 4 nhân · 3 GB RAM · 45 Hz'],
         ['Chơi game', 'Chơi game · 6 nhân · 4 GB RAM · 60 Hz'],
-        ['Tối đa', 'Tối đa · Toàn bộ CPU / RAM / 120 Hz']
+        ['Tối đa', 'Tối đa · tới 8 nhân / 12 GB RAM / 120 Hz']
       ],
       tablet: [
+        ['Treo nhiều máy', 'Tablet Treo máy · 1024p · 20 FPS · 3 GB'],
         ['Siêu nhẹ', 'Tablet Nhẹ · 1024p · 2 nhân · 2 GB'],
         ['Mượt', 'Tablet Mượt · 1280p · 4 nhân · 3 GB'],
         ['Chơi game', 'Tablet Full HD · 1920p · 60 Hz · 4 GB'],
@@ -998,7 +1002,8 @@ HTML_TEMPLATE = r'''<!doctype html>
     function profileOptionsHtml(cat, selectedVal) {
       const kind = catGroup(cat);
       const opts = PROFILE_OPTIONS_BY_KIND[kind] || PROFILE_OPTIONS_BY_KIND.phone;
-      return opts.map(([val, lbl]) => `<option value="${val}" ${selectedVal === val ? 'selected' : ''}>${lbl}</option>`).join('');
+      const safeVal = opts.some(([val]) => val === selectedVal) ? selectedVal : 'Mượt';
+      return opts.map(([val, lbl]) => `<option value="${val}" ${safeVal === val ? 'selected' : ''}>${lbl}</option>`).join('');
     }
     function profileHintText(cat, prof) {
       const kind = catGroup(cat);
@@ -1007,12 +1012,11 @@ HTML_TEMPLATE = r'''<!doctype html>
       return PROFILE_HINTS[prof] || '';
     }
     const GRAPHICS_HINTS = {
-      'GPU của máy': 'Dùng card đồ họa máy tính qua OpenGL — Mượt và ổn định nhất, tránh lỗi treo game/màn hình trắng.',
-      'DirectX (ANGLE)': 'Dùng ANGLE (SwANGLE) — Ổn định, hạn chế lỗi driver GPU & đỡ lag dần khi treo máy dài giờ.',
+      'GPU của máy': 'Dùng card đồ họa máy tính qua OpenGL (tự ưu tiên card rời trên laptop) — Mượt và ổn định nhất.',
+      'GPU của máy (Vulkan)': 'Bật Vulkan đa luồng cho card rời NVIDIA/AMD chơi game 3D nặng (nếu gặp lỗi WebView hãy đổi lại OpenGL).',
       'Tự động': 'Để Android Emulator tự chọn chế độ đồ họa phù hợp với phần cứng máy tính.',
-      'GPU của máy (Vulkan)': 'Bật thêm Vulkan cho game 3D mới (nếu gặp lỗi đen/treo trên một số card NVIDIA hãy đổi lại OpenGL).',
-      'Tương thích (OpenGL)': 'Chế độ tương thích OpenGL — Dùng khi driver GPU cũ hoặc gặp lỗi hiển thị nhẹ.',
-      'Kết xuất bằng CPU': 'Chạy hoàn toàn bằng CPU (SwiftShader) — Dùng khi máy không có card đồ họa hoặc lỗi driver.'
+      'Phần mềm ổn định (SwANGLE - CPU)': 'Kết xuất phần mềm bằng CPU (ANGLE SwiftShader) — Chỉ dùng khi card đồ họa lỗi driver / đen màn hình.',
+      'Kết xuất bằng CPU': 'Chạy hoàn toàn bằng CPU (SwiftShader) — Dự phòng cuối khi máy không có card đồ họa hoặc lỗi driver.'
     };
     const CAT_HINTS = {
       phone: 'Dùng chung ảnh Android 14 · 0 MB tải thêm',
@@ -1273,11 +1277,10 @@ HTML_TEMPLATE = r'''<!doctype html>
                       <label class="field-label">Đồ họa</label>
                       <select data-field="graphics" data-mid="${m.index}" ${locked ? 'disabled' : ''} class="glass-input">
                         <option value="GPU của máy" ${m.graphics === 'GPU của máy' ? 'selected' : ''}>GPU của máy (OpenGL ổn định)</option>
-                        <option value="DirectX (ANGLE)" ${m.graphics === 'DirectX (ANGLE)' ? 'selected' : ''}>DirectX (ANGLE — SwANGLE ổn định, ít lag)</option>
+                        <option value="GPU của máy (Vulkan)" ${m.graphics === 'GPU của máy (Vulkan)' ? 'selected' : ''}>GPU của máy (Vulkan — Game 3D)</option>
                         <option value="Tự động" ${m.graphics === 'Tự động' ? 'selected' : ''}>Tự động</option>
-                        <option value="GPU của máy (Vulkan)" ${m.graphics === 'GPU của máy (Vulkan)' ? 'selected' : ''}>GPU của máy (Vulkan)</option>
-                        <option value="Tương thích (OpenGL)" ${m.graphics === 'Tương thích (OpenGL)' ? 'selected' : ''}>Tương thích (OpenGL)</option>
-                        <option value="Kết xuất bằng CPU" ${m.graphics === 'Kết xuất bằng CPU' ? 'selected' : ''}>Kết xuất bằng CPU</option>
+                        <option value="Phần mềm ổn định (SwANGLE - CPU)" ${m.graphics === 'Phần mềm ổn định (SwANGLE - CPU)' ? 'selected' : ''}>Phần mềm ổn định (SwANGLE - CPU)</option>
+                        <option value="Kết xuất bằng CPU" ${m.graphics === 'Kết xuất bằng CPU' ? 'selected' : ''}>Kết xuất bằng CPU (SwiftShader)</option>
                       </select>
                       <p class="field-hint">${esc(GRAPHICS_HINTS[m.graphics] || '')}</p>
                     </div>
@@ -1755,6 +1758,8 @@ class LiquidGlassBridge:
         self.update_installer = None
         self.closing = False
         self.stop_poll = threading.Event()
+        self.ui_ready_event = threading.Event()
+        self.webview_failed = False
         self._disk_cache = {}
         self._ram_cache = {}
         self._compact_msg = {}
@@ -1790,6 +1795,7 @@ class LiquidGlassBridge:
     def start_background_services(self):
         if self.core.IS_WINDOWS:
             threading.Thread(target=self._enforce_host_window_center, daemon=True).start()
+            threading.Thread(target=self._webview_health_watchdog, daemon=True).start()
         threading.Thread(
             target=lambda: self.analytics.track(
                 'app_open',
@@ -1898,7 +1904,29 @@ class LiquidGlassBridge:
             if self.stop_poll.wait(12.0):
                 break
 
+    def _webview_health_watchdog(self):
+        """If Edge WebView2 fails silently (blank #070b14 window) for 8s on Windows, close cleanly so Tkinter fallback runs."""
+        if not self.core.IS_WINDOWS:
+            return
+        if self.ui_ready_event.wait(8.0):
+            return
+        if self.closing or self.ui_ready_event.is_set():
+            return
+        self.webview_failed = True
+        with contextlib.suppress(OSError):
+            log_dir = self.core.DATA / 'logs'
+            log_dir.mkdir(parents=True, exist_ok=True)
+            (log_dir / 'liquid-ui-error.log').write_text(
+                'WebView2 did not signal pywebviewready within 8.0s; falling back to legacy Tkinter UI.\n',
+                encoding='utf-8',
+            )
+        hwnd = self._host_hwnd()
+        if hwnd:
+            with contextlib.suppress(Exception):
+                self.core.USER32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE (pure Win32 async, never window.destroy)
+
     def get_catalog(self):
+        self.ui_ready_event.set()
         return {
             'models': self.models_catalog,
             'categories': self.categories_catalog,
@@ -1965,6 +1993,7 @@ class LiquidGlassBridge:
         )
 
     def get_state(self):
+        self.ui_ready_event.set()
         with self.lock:
             total_bytes = 0
             any_disk_ready = False
@@ -2858,7 +2887,7 @@ class LiquidGlassBridge:
                 self._ram_cache.pop(machine.index, None)
                 self._action_msg.pop(machine.index, None)
             if can_gpu_fallback:
-                fallback_gfx = 'Kết xuất bằng CPU' if self.core.IS_MACOS else 'DirectX (ANGLE)'
+                fallback_gfx = 'Kết xuất bằng CPU' if self.core.IS_MACOS else 'Phần mềm ổn định (SwANGLE - CPU)'
                 with self.lock:
                     machine.gpu_fallback_tried = True
                     machine.graphics = fallback_gfx
@@ -2877,7 +2906,7 @@ class LiquidGlassBridge:
                 elif path_issue:
                     fail_detail = f'{path_issue} (xem Nhật ký).'
                 else:
-                    fail_detail = 'Thử đổi Đồ họa sang DirectX (ANGLE) / CPU hoặc xem Nhật ký.'
+                    fail_detail = 'Thử đổi Đồ họa sang Phần mềm ổn định (SwANGLE - CPU) hoặc xem Nhật ký.'
                 machine.status = ('Android thoát do lỗi', fail_detail)
             else:
                 machine.status = ('Đã dừng', 'Bấm ▶ để khởi động lại.')
@@ -2932,7 +2961,7 @@ class LiquidGlassBridge:
             elif readiness == 'waiting':
                 machine.status = ('Android đang chậm phản hồi', 'Bấm Wait trong cửa sổ Android để tiếp tục.')
             elif time.monotonic() - machine.started > 120:
-                machine.status = ('Đang chờ Android', 'Thử đổi Đồ họa sang DirectX (ANGLE)/CPU hoặc chọn Siêu nhẹ.')
+                machine.status = ('Đang chờ Android', 'Thử đổi Đồ họa sang Phần mềm ổn định (SwANGLE - CPU) hoặc chọn Treo nhiều máy.')
         elif machine.booted and (machine.auto_clean_ram or machine.eco_mode):
             now = time.monotonic()
             if machine.last_ram_clean == 0.0:
@@ -3197,3 +3226,4 @@ def run_liquid_glass_app(core, requested=None, auto_setup=False):
         )
     finally:
         bridge.shutdown()
+    return not bridge.webview_failed

@@ -32,13 +32,15 @@ from updater import UpdateCancelled, check_for_update, download_update
 
 if IS_WINDOWS:
     import msvcrt
+    import winreg
     from ctypes import wintypes
 else:
     import fcntl
+    winreg = None
 
 
 APP_DIR = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
-APP_VERSION = '1.23.12.12.16.17'
+APP_VERSION = '1.23.12.12.16.18'
 APP_COPYRIGHT = '© 2026 Vietdroid.com'
 CPU_ARCH = 'arm64' if ANDROID_ABI == 'arm64-v8a' else 'x86_64'
 if IS_WINDOWS:
@@ -235,18 +237,24 @@ class Profile(NamedTuple):
 
 
 PROFILES = {
+    'Treo nhiều máy': Profile(2, 3072, 360, 160, 20, False, True),
+    'Siêu nhẹ': Profile(2, 2048, 360, 160, 30, False, True),
     'Mượt': Profile(4, 3072, 480, 214, 45, True, False),
     'Chơi game': Profile(6, 4096, 720, 320, 60, True, False),
     'Tối đa': Profile(0, 0, 0, 640, 120, True, False, True),
-    'Siêu nhẹ': Profile(2, 2048, 360, 160, 30, False, True),
 }
 GRAPHICS = {
-    'Tự động': 'auto',
     'GPU của máy': 'host',
-    'DirectX (ANGLE)': 'swangle',
     'GPU của máy (Vulkan)': 'vulkan',
-    'Tương thích (OpenGL)': 'opengl',
+    'Tự động': 'auto',
+    'Phần mềm ổn định (SwANGLE - CPU)': 'swangle',
     'Kết xuất bằng CPU': 'software',
+}
+LEGACY_GRAPHICS_MAP = {
+    'DirectX (ANGLE)': 'GPU của máy',
+    'Tương thích (OpenGL)': 'GPU của máy',
+    'angle_indirect': 'GPU của máy',
+    'opengl': 'GPU của máy',
 }
 STORAGE_OPTIONS = (8, 16, 32, 64)
 DEFAULT_STORAGE_GB = 16
@@ -540,6 +548,88 @@ def owns_storage(marker, key):
     return bool(key and marker.is_file() and marker.read_bytes() == key.encode('ascii'))
 
 
+_EMU_CAPS_CACHE = {}
+
+
+def _emulator_capabilities(emulator_path):
+    """Detect supported CLI flags & advancedFeatures for the installed Emulator (handles 35.x/36.x/37.x safely)."""
+    key = str(emulator_path)
+    cached = _EMU_CAPS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    caps = {'crash_report_mode': False, 'features': set()}
+    emu_path = Path(emulator_path)
+    if emu_path.is_file():
+        # 1. Read lib/advancedFeatures.ini (instant, 0ms) to know exact supported -feature names
+        adv_ini = emu_path.parent / 'lib' / 'advancedFeatures.ini'
+        with contextlib.suppress(OSError):
+            for ln in adv_ini.read_text(encoding='utf-8', errors='replace').splitlines():
+                s = ln.strip()
+                if s and not s.startswith('#') and '=' in s:
+                    caps['features'].add(s.split('=', 1)[0].strip())
+        # 2. Check -help-all for -crash-report-mode (added in Emulator 37.x; absent in 36.x)
+        try:
+            proc = subprocess.run(
+                [str(emu_path), '-help-all'],
+                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                timeout=6, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW_FLAGS,
+            )
+            help_text = (proc.stdout or '') + (proc.stderr or '')
+            caps['crash_report_mode'] = '-crash-report-mode' in help_text
+        except (OSError, subprocess.SubprocessError):
+            caps['crash_report_mode'] = False
+    _EMU_CAPS_CACHE[key] = caps
+    return caps
+
+
+def _ensure_high_perf_gpu_windows(exe_path):
+    """Register High Performance discrete GPU preference (GpuPreference=2) in HKCU for dual-GPU Windows laptops."""
+    if not IS_WINDOWS or winreg is None:
+        return
+    try:
+        target = str(Path(exe_path).resolve())
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER,
+            r'Software\Microsoft\DirectX\UserGpuPreferences',
+            0,
+            winreg.KEY_READ | winreg.KEY_SET_VALUE,
+        ) as key:
+            try:
+                current, _ = winreg.QueryValueEx(key, target)
+            except FileNotFoundError:
+                current = None
+            if current != 'GpuPreference=2;':
+                winreg.SetValueEx(key, target, 0, winreg.REG_SZ, 'GpuPreference=2;')
+    except OSError:
+        pass
+
+
+def _set_process_priority(proc, level):
+    """Adjust QEMU process priority on Windows ('above_normal', 'normal', 'below_normal')."""
+    if not IS_WINDOWS or proc is None:
+        return
+    cls_map = {
+        'above_normal': 0x00008000,
+        'normal': 0x00000020,
+        'below_normal': 0x00004000,
+    }
+    prio = cls_map.get(level)
+    if not prio:
+        return
+    try:
+        pid = proc.pid
+        if not pid:
+            return
+        handle = ctypes.windll.kernel32.OpenProcess(0x0200, False, int(pid))
+        if handle:
+            try:
+                ctypes.windll.kernel32.SetPriorityClass(handle, prio)
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
 class Android:
     def __init__(self, sdk, index=1, settings=None):
         self.index = index
@@ -551,8 +641,9 @@ class Android:
         self.set_sdk(sdk)
         self.name = machine_name(settings.get('name')) or f'Máy {index}'
         self.profile = settings.get('profile', recommended_profile())
-        self.graphics = settings.get('graphics', 'Tự động')
-        self.automatic_graphics = 'software' if (DATA / 'prefer-software-graphics').is_file() else 'auto'
+        raw_graphics = settings.get('graphics', 'Tự động' if IS_MACOS else 'GPU của máy')
+        self.graphics = LEGACY_GRAPHICS_MAP.get(raw_graphics, raw_graphics)
+        self.automatic_graphics = 'auto'
         model_id = settings.get('model')
         self.model_id = model_id if isinstance(model_id, str) and model_id in DEVICE_MODELS else DEFAULT_MODEL
         self.report_model = settings.get('report_model') is True
@@ -734,7 +825,8 @@ class Android:
     def allocated_cores(self, profile):
         host_cores = os.cpu_count() or 4
         if profile.unlimited or profile.cores <= 0:
-            return max(1, host_cores)
+            # Cap QEMU WHPX/KVM vCPUs at 8: >8 vCPUs degrades scheduling & stalls multi-VM hosts.
+            return min(8, max(1, host_cores))
         return min(profile.cores, DEVICE_MODELS[self.model_id].cpu_cores, host_cores)
 
     def allocated_memory(self, profile):
@@ -743,10 +835,22 @@ class Android:
         ram_mb = host_memory_mb()
         if ram_mb <= 0:
             return 8192
-        # Allocate up to ~75% of host RAM (keeping >= 2 GB free for host OS stability)
+        # Allocate up to ~75% of host RAM, capped at 12 GB (optimal ceiling for Android 14 x86_64)
         max_safe = min(ram_mb * 3 // 4, max(4096, ram_mb - 2048))
         rounded = (max_safe // 512) * 512
-        return max(4096, min(32768, rounded))
+        return max(4096, min(12288, rounded))
+
+    def _preferred_priority_level(self, profile=None):
+        if self.eco_mode:
+            return 'below_normal'
+        prof = profile if profile is not None else PROFILES.get(self.profile)
+        if prof is None:
+            return 'normal'
+        if prof.max_refresh_rate <= 24:
+            return 'below_normal'
+        if prof.unlimited or prof.max_refresh_rate >= 60:
+            return 'above_normal'
+        return 'normal'
 
     @property
     def renderer(self):
@@ -911,9 +1015,10 @@ class Android:
         if enabled:
             self.clean_ram()
         self.eco_mode = enabled
+        _set_process_priority(self.process, self._preferred_priority_level())
         if enabled:
-            return True, 'Đã bật Treo game (Eco): tắt hiệu ứng, giảm sáng, xả cache & tự động dọn RAM mỗi 30 phút.'
-        return True, 'Đã tắt Treo game (Eco): khôi phục hiển thị và hiệu ứng bình thường.'
+            return True, 'Đã bật Treo game (Eco): tắt hiệu ứng, hạ ưu tiên CPU, xả cache & tự động dọn RAM mỗi 30 phút.'
+        return True, 'Đã tắt Treo game (Eco): khôi phục hiệu năng, hiển thị và hiệu ứng bình thường.'
 
     def compact_disk(self):
         if self.running:
@@ -1127,19 +1232,34 @@ class Android:
             port = claim_port(self.radio.console_port if self.radio else None)
             port_args = ('-port', str(port)) if port <= 5584 else ('-ports', f'{port},{port + 1}')
             mem_mb = self.allocated_memory(profile)
+            graphics = LEGACY_GRAPHICS_MAP.get(graphics, graphics)
             if graphics in GRAPHICS:
                 mapped = GRAPHICS[graphics]
                 graphics = self.automatic_graphics if mapped == 'auto' else mapped
             if graphics == 'angle_indirect':
-                graphics = 'swangle'
+                graphics = 'host'
             gpu_arg = 'host' if graphics in ('opengl', 'vulkan') else graphics
+            caps = _emulator_capabilities(self.emulator)
+            avail_features = caps['features']
+            feature_flags = ['-WiFiPacketStream']
+            for opt_off in ('GLPipeChecksum', 'Uwb', 'NetsimWebUi'):
+                if opt_off in avail_features:
+                    feature_flags.append(f'-{opt_off}')
+            # On Windows/Linux: disable Vulkan unless explicitly selected (prevents RTX/driver WebView glitches);
+            # when Vulkan IS selected, explicitly pass 'Vulkan' so host Vulkan pipeline is enabled.
+            # On macOS (Emulator 37.3+), leave Vulkan untouched (Vulkan-on-Metal prevents Intel Mac black screen).
+            if not IS_MACOS:
+                if graphics == 'vulkan':
+                    feature_flags.append('Vulkan')
+                else:
+                    feature_flags.append('-Vulkan')
             arguments = [
                 self.emulator, '@' + self.device, *port_args, '-accel', 'on', '-gpu', gpu_arg,
                 '-cores', str(self.allocated_cores(profile)), '-memory', str(mem_mb),
                 '-netspeed', model.cellular_speed,
-                '-no-metrics', '-feature', '-WiFiPacketStream',
+                '-no-metrics', '-feature', ','.join(feature_flags),
             ]
-            if IS_MACOS:
+            if IS_MACOS and caps['crash_report_mode']:
                 arguments.extend(('-crash-report-mode', 'disabled'))
             if self.root_mode:
                 arguments.append('-writable-system')
@@ -1152,10 +1272,6 @@ class Android:
                 arguments.extend(('-ramdisk', boot_image))
             if sim_path is not None:
                 arguments.extend(('-icc-profile', sim_path))
-            # Disable Vulkan on Windows/Linux unless explicitly chosen: prevents RTX/NVIDIA VkEmulation freezes & blank WebViews.
-            # On macOS (Emulator 37.3+), keep Vulkan-on-Metal (MoltenVK/KosmicKrisp) enabled so Intel Macs don't render a black screen.
-            if not IS_MACOS and graphics != 'vulkan':
-                arguments.extend(('-feature', '-Vulkan'))
             if not profile.quick_boot or graphics in ('software', 'swangle'):
                 arguments.append('-no-snapshot')
             elif cold_boot or hardware_changed or proxy_url:
@@ -1170,7 +1286,8 @@ class Android:
             try:
                 self.log.parent.mkdir(parents=True, exist_ok=True)
                 with self.log.open('wb') as log:
-                    self.process = self.launch_engine(arguments, log)
+                    self.process = self.launch_engine(arguments, log, prefer_discrete_gpu=(gpu_arg in ('host', 'auto')))
+                _set_process_priority(self.process, self._preferred_priority_level(profile))
             except OSError:
                 release_port(port)
                 raise
@@ -1187,7 +1304,7 @@ class Android:
         self.started = time.monotonic()
         self.reconnected = False
 
-    def launch_engine(self, arguments, log):
+    def launch_engine(self, arguments, log, prefer_discrete_gpu=True):
         def spawn(args, env, executable=None, cwd=None):
             str_args = [str(arg) for arg in args]
             if IS_WINDOWS:
@@ -1209,6 +1326,8 @@ class Android:
         libraries = launcher / 'lib64'
         qt = libraries / 'qt'
         original = launcher / 'qemu' / 'windows-x86_64' / 'qemu-system-x86_64.exe'
+        if prefer_discrete_gpu and original.is_file():
+            _ensure_high_perf_gpu_windows(original)
         ascii_name = unicodedata.normalize('NFKD', self.name).encode('ascii', 'ignore').decode('ascii')
         safe_slug = re.sub(r'[^A-Za-z0-9_-]+', '_', ascii_name).strip('_')[:24]
         alias_label = f'{self.index}_{safe_slug}' if safe_slug else f'May_{self.index}'
@@ -1226,6 +1345,8 @@ class Android:
             return spawn(arguments, self.env)
         else:
             self.engine_alias = alias
+        if prefer_discrete_gpu:
+            _ensure_high_perf_gpu_windows(alias)
 
         # Keep the SDK's executable and DLLs intact. The process image uses the hard link,
         # while argv[0] and the library paths let QEMU find the original runtime files.
@@ -1266,7 +1387,7 @@ class Android:
         display = self.display_settings(profile)
         mem_mb = self.allocated_memory(profile)
         if graphics == 'angle_indirect':
-            graphics = 'swangle'
+            graphics = 'host'
         gpu_mode = 'host' if graphics in ('opengl', 'vulkan') else graphics
         hardware = {
             'hw.cpu.ncore': self.allocated_cores(profile), 'hw.ramSize': mem_mb,
@@ -1432,7 +1553,7 @@ class Android:
             return False
         if (time.monotonic() - self.started) > 25.0:
             return False
-        if self.graphics not in ('Tự động', 'GPU của máy', 'GPU của máy (Vulkan)', 'Tương thích (OpenGL)'):
+        if self.graphics not in ('Tự động', 'GPU của máy', 'GPU của máy (Vulkan)'):
             return False
         if exit_code in (-1073741515, 3221225781):
             return False
@@ -1471,7 +1592,7 @@ class Android:
         if re.search(r'(?i)(ANDROID_AVD_HOME is defined but there is no file|Unknown AVD name|unknown virtual device name)', text):
             return 'Emulator không đọc được cấu hình tại thư mục lưu (tránh lưu thẳng ở gốc ổ đĩa như D:\\ hoặc E:\\ — hãy tạo máy vào thư mục con như E:\\VietDroid-AVD).'
         if re.search(r'(?i)(hasSufficientHwGpu.{0,80}fail|libgfxstream|Could not create OpenGL|Failed to initialize opengles|Vulkan.{0,40}fail)', text):
-            return 'Driver card đồ họa máy tính không tương thích. Hãy đổi mục Đồ họa sang DirectX (ANGLE) hoặc Kết xuất bằng CPU.'
+            return 'Driver card đồ họa máy tính không tương thích. Hãy đổi mục Đồ họa sang Phần mềm ổn định (SwANGLE - CPU) hoặc Kết xuất bằng CPU.'
         # Extract last actionable ERROR / FATAL / PANIC line from log so users and support immediately see the real cause.
         raw_err = ''
         for line in reversed(text.splitlines()):
@@ -1484,10 +1605,10 @@ class Android:
                     raw_err = cleaned[:170]
                     break
         if raw_err:
-            return f'Chi tiết lỗi: {raw_err} (thử đổi Đồ họa sang DirectX (ANGLE) / CPU hoặc xem Nhật ký).'
+            return f'Chi tiết lỗi: {raw_err} (thử đổi Đồ họa sang Phần mềm ổn định (SwANGLE - CPU) hoặc xem Nhật ký).'
         if exit_code is not None and exit_code not in (0, 1):
             hex_code = f'0x{exit_code & 0xFFFFFFFF:08X}'
-            return f'Tiến trình máy ảo dừng đột ngột (mã {hex_code}). Thử đổi Đồ họa sang DirectX (ANGLE) / CPU hoặc xem Nhật ký.'
+            return f'Tiến trình máy ảo dừng đột ngột (mã {hex_code}). Thử đổi Đồ họa sang Phần mềm ổn định (SwANGLE - CPU) hoặc xem Nhật ký.'
         return ''
 
     def close_aborted_qemu(self):
@@ -1844,7 +1965,22 @@ def find_sdk():
         saved = SDK_PATH.read_text(encoding='utf-8-sig').strip()
     except OSError:
         saved = None
-    candidates = [Path(loc) for loc in (saved, os.environ.get('ANDROID_HOME'), os.environ.get('ANDROID_SDK_ROOT'), default) if loc]
+    extra_win = []
+    app_drive_sdk = None
+    if IS_WINDOWS:
+        # If user explicitly installed VietDroid on a non-C drive (e.g. D:\VietDroid), check & prefer <drive>:\VietDroid-SDK
+        if getattr(sys, 'frozen', False):
+            with contextlib.suppress(OSError):
+                app_drv = Path(sys.executable).resolve().drive.upper()
+                if app_drv and app_drv != 'C:':
+                    app_drive_sdk = Path(app_drv + '\\') / 'VietDroid-SDK'
+                    extra_win.append(app_drive_sdk)
+        extra_win.append(Path('D:\\VietDroid-SDK'))
+    candidates = [
+        Path(loc)
+        for loc in (saved, os.environ.get('ANDROID_HOME'), os.environ.get('ANDROID_SDK_ROOT'), default, *extra_win)
+        if loc
+    ]
     for path in candidates:
         if Android(path).installed:
             return path
@@ -1856,6 +1992,10 @@ def find_sdk():
                 return path
         except OSError:
             continue
+    if IS_WINDOWS and app_drive_sdk is not None:
+        with contextlib.suppress(OSError):
+            if shutil.disk_usage(app_drive_sdk.anchor).free >= 9 * 1024 * 1024 * 1024:
+                return app_drive_sdk
     return default
 
 
@@ -2980,8 +3120,8 @@ class Window:
     def update_graphics_label(self):
         renderer = self.selected.renderer if self.selected else None
         host_gpu = 'GPU Windows' if IS_WINDOWS else ('GPU macOS' if IS_MACOS else 'GPU Linux')
-        label = {'software': 'CPU', 'host': f'{host_gpu} · OpenGL', 'vulkan': f'{host_gpu} · Vulkan',
-                 'opengl': f'{host_gpu} · OpenGL'}.get(renderer)
+        label = {'software': 'CPU', 'swangle': 'SwANGLE · CPU', 'host': f'{host_gpu} · OpenGL',
+                 'vulkan': f'{host_gpu} · Vulkan', 'opengl': f'{host_gpu} · OpenGL'}.get(renderer)
         self.graphics_label.configure(text=f'Đồ họa · {label}' if label else 'Đồ họa')
 
     def show_machine(self):
@@ -4025,15 +4165,20 @@ if __name__ == '__main__':
                 ctypes.windll.kernel32.SetDllDirectoryW(None)
             use_liquid = '--legacy-ui' not in sys.argv[1:]
             launched_liquid = False
+            webview_fallback_notice = ''
             if use_liquid:
                 try:
                     import liquid_glass_ui
-                    liquid_glass_ui.run_liquid_glass_app(
+                    launched_liquid = bool(liquid_glass_ui.run_liquid_glass_app(
                         sys.modules[__name__],
                         requested=requested,
                         auto_setup=auto_setup,
-                    )
-                    launched_liquid = True
+                    ))
+                    if not launched_liquid:
+                        webview_fallback_notice = (
+                            'Đã tự chuyển sang giao diện dự phòng do Edge WebView2 trên máy chưa sẵn sàng. '
+                            'Cài lại Microsoft Edge WebView2 Runtime để dùng giao diện Liquid Glass.'
+                        )
                 except Exception:
                     import traceback
                     with contextlib.suppress(OSError):
@@ -4046,6 +4191,8 @@ if __name__ == '__main__':
                 root.withdraw()
                 app = Window(root)
                 app.show_centered()
+                if webview_fallback_notice:
+                    app.notice.configure(text=webview_fallback_notice)
                 app.analytics.track(
                     'app_open',
                     weak_host=is_weak_host(),

@@ -40,7 +40,7 @@ GOOGLE_APIS_SYSIMG_XML = 'https://dl.google.com/android/repository/sys-img/googl
 ANDROID_TV_SYSIMG_XML = 'https://dl.google.com/android/repository/sys-img/android-tv/sys-img2-3.xml'
 GOOGLE_TV_SYSIMG_XML = 'https://dl.google.com/android/repository/sys-img/google-tv/sys-img2-3.xml'
 USER_AGENT = 'VietDroid/1.0'
-MIN_FREE_BYTES_FULL = 6 * 1024 * 1024 * 1024  # 6 GiB needed to download + extract Android 14 image safely
+MIN_FREE_BYTES_FULL = 9 * 1024 * 1024 * 1024  # 9 GiB needed to download + extract Android 14 (~7.3 GB) safely
 
 
 class SetupCancelled(Exception):
@@ -165,17 +165,59 @@ def _is_usable_dir(path):
         return False
 
 
-def _fallback_sdk_dir():
+def _best_windows_sdk_drive(min_free_bytes=MIN_FREE_BYTES_FULL, exclude_anchor=None):
+    """Find the best writable non-system Windows drive (preferring the drive where VietDroid is installed)."""
+    if not IS_WINDOWS:
+        return None
+    excl = (exclude_anchor or '').rstrip('\\/').upper()
+    seen = set()
+    ordered_anchors = []
+    # Prefer the drive where VietDroid itself was installed (e.g. D:\VietDroid -> D:\VietDroid-SDK)
+    try:
+        app_root = Path(sys.executable).resolve() if getattr(sys, 'frozen', False) else Path(__file__).resolve()
+        app_drive = app_root.drive.upper()
+        if app_drive and app_drive != 'C:' and app_drive != excl:
+            ordered_anchors.append(app_drive + '\\')
+            seen.add(app_drive)
+    except OSError:
+        pass
+    # Scan other writable drives sorted by largest free space
+    others = []
+    for letter in 'DEFGHIJKLMNOPQRSTUVWXYZ':
+        drv = f'{letter}:'
+        if drv in seen or drv == excl:
+            continue
+        anchor = Path(drv + '\\')
+        if not _is_usable_dir(anchor):
+            continue
+        try:
+            free = shutil.disk_usage(anchor).free
+        except OSError:
+            continue
+        others.append((free, drv + '\\'))
+    others.sort(reverse=True)
+    ordered_anchors.extend(a for _, a in others)
+
+    for anchor_str in ordered_anchors:
+        anchor = Path(anchor_str)
+        if not _is_usable_dir(anchor):
+            continue
+        try:
+            if shutil.disk_usage(anchor).free < min_free_bytes:
+                continue
+        except OSError:
+            continue
+        candidate = anchor / 'VietDroid-SDK'
+        if _can_use_or_create_dir(candidate):
+            return candidate
+    return None
+
+
+def _fallback_sdk_dir(min_free_bytes=MIN_FREE_BYTES_FULL, exclude_anchor=None):
     if IS_WINDOWS:
-        alt_drive = Path('D:/')
-        if _is_usable_dir(alt_drive):
-            try:
-                if shutil.disk_usage(alt_drive).free >= MIN_FREE_BYTES_FULL:
-                    candidate = Path('D:/VietDroid-SDK')
-                    if _can_use_or_create_dir(candidate):
-                        return candidate
-            except OSError:
-                pass
+        best = _best_windows_sdk_drive(min_free_bytes=min_free_bytes, exclude_anchor=exclude_anchor)
+        if best is not None:
+            return best
         return Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'VietDroid' / 'Sdk'
     if IS_MACOS:
         return Path.home() / 'Library' / 'Application Support' / 'VietDroid' / 'Sdk'
@@ -236,15 +278,9 @@ def choose_install_sdk(preferred):
     if free >= MIN_FREE_BYTES_FULL:
         return preferred
     if IS_WINDOWS:
-        alt_drive = Path('D:/')
-        if _is_usable_dir(alt_drive):
-            try:
-                if shutil.disk_usage(alt_drive).free >= MIN_FREE_BYTES_FULL:
-                    candidate = Path('D:/VietDroid-SDK')
-                    if _can_use_or_create_dir(candidate):
-                        return candidate
-            except OSError:
-                pass
+        best = _best_windows_sdk_drive(min_free_bytes=MIN_FREE_BYTES_FULL, exclude_anchor=preferred.anchor)
+        if best is not None:
+            return best
     return preferred
 
 
@@ -530,11 +566,31 @@ def install_android_sdk(sdk_dir, cancel_event, progress_callback, root_mode=Fals
     required_free = max(needed_space - existing_parts, 512 * 1024 * 1024)
     free_bytes = shutil.disk_usage(sdk_dir).free
     if free_bytes < required_free:
-        need_gb = required_free / (1024 ** 3)
-        free_gb = free_bytes / (1024 ** 3)
-        raise RuntimeError(
-            f'Ổ {sdk_dir.anchor} còn trống {free_gb:.1f} GB, cần khoảng {need_gb:.1f} GB để tải và cài Android 14.'
+        # If this is a fresh SDK install on Windows and current drive lacks space, automatically switch
+        # to the best writable alternate drive (e.g. D:\VietDroid-SDK or E:\VietDroid-SDK).
+        has_core = (
+            (sdk_dir / 'emulator' / f'emulator{EXE_SUFFIX}').is_file()
+            or (sdk_dir / 'platform-tools' / f'adb{EXE_SUFFIX}').is_file()
         )
+        switched = None
+        if IS_WINDOWS and not has_core:
+            alt = _best_windows_sdk_drive(min_free_bytes=required_free, exclude_anchor=sdk_dir.anchor)
+            if alt is not None:
+                try:
+                    switched = _ensure_sdk_dir(alt)
+                except OSError:
+                    switched = None
+        if switched is not None:
+            sdk_dir = switched
+            downloads_dir = sdk_dir / '.vietdroid-downloads'
+            free_bytes = shutil.disk_usage(sdk_dir).free
+        else:
+            need_gb = required_free / (1024 ** 3)
+            free_gb = free_bytes / (1024 ** 3)
+            raise RuntimeError(
+                f'Ổ {sdk_dir.anchor} còn trống {free_gb:.1f} GB, cần khoảng {need_gb:.1f} GB để tải và cài {mode_label}. '
+                'Hãy bấm nút SDK trên thanh trên cùng để chọn ổ đĩa khác còn trống nhiều hơn (vd: D:\\VietDroid-SDK).'
+            )
 
     total_weight = sum(pkg.size for pkg in resolved) or 1
     completed_weight = 0
